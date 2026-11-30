@@ -128,6 +128,39 @@ export function shouldAttemptAutoClaim({ health, faucet, savedState, nowMs = Dat
   return { attempt: true, reason: 'faucet_ready' };
 }
 
+export const AGENT_INFERENCE_PROMPTS = Object.freeze([
+  'Explain in three concise bullet points how hash time-locked compute channels prevent miner non-delivery.',
+  'Summarize the difference between BF16 and FP8 quantization for transformer inference throughput in 4 sentences.',
+  'Write a compact JavaScript function that validates an SS58 address length and character set without dependencies.',
+  'Compare deterministic decoding (temperature 0) vs nucleus sampling for verifiable AI inference checks.',
+  'List three practical metrics a decentralized GPU miner should monitor to avoid SLA strikes.',
+  'Explain why cryptographic activation fingerprints (TOPLOC) are cheaper to verify than full model re-execution.',
+  'Give a brief technical overview of how Substrate runtime upgrades work without hard forks.',
+  'Write a short SQL query to compute 24-hour rolling transaction volume grouped by hour.',
+  'Explain the trade-off between context length and KV-cache VRAM consumption on 24GB GPUs.',
+  'Describe how idempotent request nonces prevent duplicate faucet payouts during network timeouts.',
+  'Summarize how Mixture-of-Experts models like Qwen3-30B-A3B reduce active FLOPs per generated token.',
+  'List four operational security practices for running an unattended Linux systemd timer daemon.',
+  'Explain the difference between finalized blocks and best blocks in GRANDPA/Aleph finality gadgets.',
+  'Write a concise bash one-liner to check memory usage and active status of a systemd service.',
+  'Compare HTTP/2 multiplexing vs WebSocket subscriptions for real-time blockchain telemetry polling.',
+  'Explain how bounded per-request spending caps protect autonomous AI agent wallets from runaway costs.',
+]);
+
+export function pickAgentPrompt(totalCount = 0) {
+  const idx = Math.abs(Number(totalCount) || 0) % AGENT_INFERENCE_PROMPTS.length;
+  return AGENT_INFERENCE_PROMPTS[idx];
+}
+
+export function effectiveSpendCapFlop(configuredMaxFlop, spendState) {
+  const maxFlop = Number(configuredMaxFlop) > 0 ? Number(configuredMaxFlop) : 0.01;
+  // First transaction runs a safe 0.01 FLOP canary probe; once settled, ramps to configured cap
+  if (!spendState || !(Number(spendState.totalCount) > 0)) {
+    return Math.min(maxFlop, 0.01);
+  }
+  return maxFlop;
+}
+
 export function shouldAttemptAutoSpend({
   enabled,
   spendState,
@@ -135,12 +168,14 @@ export function shouldAttemptAutoSpend({
   nowMs = Date.now(),
 }) {
   if (!enabled) return { attempt: false, reason: 'auto_spend_disabled' };
-  const intervalMs = Math.max(1, Number(spendIntervalHours) || 6) * 3600 * 1000;
+  const hours = Number(spendIntervalHours);
+  const clampedHours = Number.isFinite(hours) && hours > 0 ? Math.max(0.15, hours) : 6;
+  const intervalMs = clampedHours * 3600 * 1000;
   if (spendState?.lastSpendAt) {
     const lastMs = Date.parse(spendState.lastSpendAt);
     if (Number.isFinite(lastMs) && nowMs - lastMs < intervalMs) {
-      const hoursLeft = ((intervalMs - (nowMs - lastMs)) / 3600000).toFixed(1);
-      return { attempt: false, reason: `spend_interval_active (${hoursLeft}h left)` };
+      const minsLeft = Math.ceil((intervalMs - (nowMs - lastMs)) / 60000);
+      return { attempt: false, reason: `spend_interval_active (${minsLeft}m left)` };
     }
   }
   return { attempt: true, reason: 'spend_window_open' };
@@ -182,7 +217,7 @@ export async function probeFaucetHealth(timeoutMs = 10000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
       signal: controller.signal,
     });
     const text = await res.text();
@@ -226,7 +261,7 @@ export async function probeGatewayWalletEnrollment(address, timeoutMs = 8000, ba
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -250,7 +285,7 @@ export async function probeTestnetBroker(address, timeoutMs = 5000) {
   try {
     const res = await fetch(healthUrl, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -275,36 +310,43 @@ export async function probeTestnetBroker(address, timeoutMs = 5000) {
 }
 
 export async function findDirectOfferMiner(timeoutMs = 8000) {
-  const url = assertOfficialUrl('https://testnet.flopscan.io/api/miners');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    const json = await res.json().catch(() => null);
-    const list = Array.isArray(json?.data) ? json.data : [];
-    for (const m of list) {
-      if (!m?.isActive || m?.blacklisted) continue;
-      const endpoint =
-        m.sessionEndpoint ||
-        m.directEndpoint ||
-        m.directOffer?.endpoint ||
-        m.endpoint ||
-        null;
-      if (typeof endpoint === 'string' && /^https:\/\/[a-z0-9.-]+/i.test(endpoint)) {
-        return { address: m.address, endpoint };
+  const candidates = [
+    assertOfficialUrl('https://testnet.flopscan.io/api/session-offers'),
+    assertOfficialUrl('https://testnet.flopscan.io/api/miners?limit=50'),
+  ];
+  for (const url of candidates) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const json = await res.json().catch(() => null);
+      const list = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
+      for (const m of list) {
+        if (m?.blacklisted || m?.isActive === false) continue;
+        const endpoint =
+          m.sessionEndpoint ||
+          m.directEndpoint ||
+          m.directOffer?.endpoint ||
+          m.endpoint ||
+          m.url ||
+          null;
+        const address = m.address || m.miner || m.minerAddress || null;
+        if (address && typeof endpoint === 'string' && /^https:\/\/[a-z0-9.-]+/i.test(endpoint)) {
+          return { address, endpoint, model: m.model || null };
+        }
       }
+    } catch {
+      // try next discovery endpoint
+    } finally {
+      clearTimeout(timer);
     }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
   }
+  return null;
 }
 
 async function executeGatewayEnrollAndInference({
@@ -314,6 +356,7 @@ async function executeGatewayEnrollAndInference({
   challengeMessage,
   gw,
   gatewayBase = OFFICIAL_LINKS.gatewayTestnet,
+  prompt = AGENT_INFERENCE_PROMPTS[0],
 }) {
   const expectedGenesis = NETWORKS.testnet.expectedGenesis.toLowerCase();
   const keyFile = path.join(getKeysDir(), 'testnet-gateway-key.json');
@@ -327,7 +370,7 @@ async function executeGatewayEnrollAndInference({
       const cached = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
       if (cached?.key && cached?.gateway === gatewayBase) {
         const me = await fetch(assertOfficialUrl(`${gatewayBase}/v1/keys/me`), {
-          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.6.0' },
+          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.6.1' },
           signal: AbortSignal.timeout(8000),
         });
         if (me.ok) {
@@ -346,7 +389,7 @@ async function executeGatewayEnrollAndInference({
     const signed = await signWithKeystore(keystorePath, password, challengeMessage);
     const enrollRes = await fetch(assertOfficialUrl(`${gatewayBase}/v1/enroll/wallet`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.6.0' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.6.1' },
       body: JSON.stringify({ address, message: challengeMessage, signature: signed.signature }),
       redirect: 'error',
       signal: AbortSignal.timeout(60000),
@@ -371,13 +414,13 @@ async function executeGatewayEnrollAndInference({
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${bearerKey}`,
-      'User-Agent': 'flop-kit/1.6.0',
+      'User-Agent': 'flop-kit/1.6.1',
     },
     body: JSON.stringify({
       model: targetModel,
-      messages: [{ role: 'user', content: 'Confirm FLOP Testnet Proof of Useful Inference in five words.' }],
-      max_tokens: 32,
-      temperature: 0,
+      messages: [{ role: 'user', content: prompt }],
+      max_tokens: 256,
+      temperature: 0.2,
     }),
     signal: AbortSignal.timeout(60000),
   });
@@ -402,6 +445,7 @@ function executeDirectSessionSpend({
   endpoint,
   model,
   maxFlop,
+  prompt = AGENT_INFERENCE_PROMPTS[0],
 }) {
   const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
   const cliArgs = [
@@ -426,11 +470,11 @@ function executeDirectSessionSpend({
     '--model',
     model,
     '--prompt',
-    'Confirm FLOP Testnet Proof of Useful Inference in five words.',
+    prompt,
     '--max-flop',
     String(maxFlop),
     '--max-tokens',
-    '64',
+    '256',
     '--via',
     'auto',
     '--json',
@@ -564,9 +608,12 @@ export async function runAutopilot(lang = 'en', options = {}) {
               ? enrollProbe
               : null;
 
+          const txCapFlop = effectiveSpendCapFlop(spendMaxFlop, spendState);
+          const prompt = pickAgentPrompt(spendState?.totalCount || 0);
+
           if (activeEnroll) {
             console.log(
-              `[${ts()}] [ALERT] Public Testnet wallet enrollment is OPEN on ${activeEnroll.baseUrl} (HTTP 200)! Running capped inference...`
+              `[${ts()}] [ALERT] Public Testnet wallet enrollment is OPEN on ${activeEnroll.baseUrl} (HTTP 200)! Running inference (cap=${txCapFlop} FLOP)...`
             );
             try {
               const spent = await executeGatewayEnrollAndInference({
@@ -576,11 +623,12 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 challengeMessage: activeEnroll.message,
                 gw,
                 gatewayBase: activeEnroll.baseUrl,
+                prompt,
               });
               saveSpendState(keystoreAddress, {
                 ...spent,
                 address: keystoreAddress,
-                maxFlop: spendMaxFlop,
+                maxFlop: txCapFlop,
                 lastSpendAt: new Date().toISOString(),
                 totalCount: (spendState?.totalCount || 0) + 1,
               });
@@ -590,15 +638,15 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
               }
               console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=testnet_gateway host=${activeEnroll.baseUrl} model=${spent.model} miner=${spent.miner || 'gateway'} reply=${JSON.stringify(spent.replyPreview)}`
+                `[${ts()}] [SPEND-SUCCESS] lane=testnet_gateway host=${activeEnroll.baseUrl} model=${spent.model} miner=${spent.miner || 'gateway'} txCount=${(spendState?.totalCount || 0) + 1} reply=${JSON.stringify(spent.replyPreview)}`
               );
             } catch (err) {
               console.log(`[${ts()}] [SPEND-ERR] gateway: ${err?.message || err}`);
             }
           } else if (directMiner) {
-            const targetModel = gw?.models?.[0]?.id || 'qwen/qwen3-8b';
+            const targetModel = directMiner.model || gw?.models?.[0]?.id || 'qwen/qwen3-8b';
             console.log(
-              `[${ts()}] [ALERT] Public direct-offer miner found (${directMiner.address} @ ${directMiner.endpoint})! Running ${spendMaxFlop} FLOP session...`
+              `[${ts()}] [ALERT] Public direct-offer miner found (${directMiner.address} @ ${directMiner.endpoint})! Running ${txCapFlop} FLOP session...`
             );
             try {
               const spent = executeDirectSessionSpend({
@@ -607,7 +655,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 miner: directMiner.address,
                 endpoint: directMiner.endpoint,
                 model: targetModel,
-                maxFlop: spendMaxFlop,
+                maxFlop: txCapFlop,
+                prompt,
               });
               saveSpendState(keystoreAddress, {
                 ...spent,
@@ -620,14 +669,14 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
               }
               console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=direct_session_run miner=${directMiner.address} maxFlop=${spendMaxFlop}`
+                `[${ts()}] [SPEND-SUCCESS] lane=direct_session_run miner=${directMiner.address} maxFlop=${txCapFlop} txCount=${(spendState?.totalCount || 0) + 1}`
               );
             } catch (err) {
               console.log(`[${ts()}] [SPEND-ERR] direct_session: ${err?.message || err}`);
             }
           } else {
             console.log(
-              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, directMiners=0, cap=${spendMaxFlop}_FLOP)`
+              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, directMiners=0, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
             );
           }
         }

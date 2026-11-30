@@ -9,6 +9,8 @@ import { NETWORKS } from '../src/constants.js';
 import { MESSAGES, t } from '../src/i18n.js';
 import { buildOfficialSessionCommand } from '../src/modules/agent.js';
 import {
+  effectiveSpendCapFlop,
+  pickAgentPrompt,
   shouldAttemptAutoClaim,
   shouldAttemptAutoSpend,
   validateTestnetEnrollChallenge,
@@ -319,12 +321,25 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(
     shouldAttemptAutoSpend({
       enabled: true,
-      spendState: { lastSpendAt: '2026-11-26T10:00:00Z' },
-      spendIntervalHours: 6,
+      spendState: { lastSpendAt: '2026-11-26T17:40:00Z' },
+      spendIntervalHours: 0.5,
+      nowMs: now,
+    }).attempt,
+    false
+  );
+  assert.equal(
+    shouldAttemptAutoSpend({
+      enabled: true,
+      spendState: { lastSpendAt: '2026-11-26T17:20:00Z' },
+      spendIntervalHours: 0.5,
       nowMs: now,
     }).attempt,
     true
   );
+  // Canary probe starts at 0.01 FLOP for tx #1, then ramps to target cap (e.g. 0.25 FLOP)
+  assert.equal(effectiveSpendCapFlop(0.25, null), 0.01);
+  assert.equal(effectiveSpendCapFlop(0.25, { totalCount: 1 }), 0.25);
+  assert.notEqual(pickAgentPrompt(0), pickAgentPrompt(1));
 
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
@@ -382,7 +397,7 @@ test('Gateway probe parser extracts live serving models, miners, and capacity', 
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.6\.0/);
+  assert.match(ver, /flop-kit v1\.6\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

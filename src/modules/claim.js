@@ -267,7 +267,7 @@ export async function submitSignedTestnetClaim({
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'User-Agent': 'flop-kit/1.6.0',
+      'User-Agent': 'flop-kit/1.6.1',
     },
     body: JSON.stringify({
       address,
