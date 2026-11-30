@@ -90,7 +90,7 @@ test('Airdrop unlock math matches ratified protocol formulas', () => {
 
 test('Official session command builder uses session run and spend cap', () => {
   const cmd = buildOfficialSessionCommand({ network: 'testnet', maxFlop: '0.02' });
-  assert.match(cmd, /@flop-labs\/cli@0\.10\.4/);
+  assert.match(cmd, /@flop-labs\/cli@0\.10\.5/);
   assert.match(cmd, /session run/);
   assert.match(cmd, /qwen\/qwen3-14b/);
   assert.match(cmd, /--max-flop 0\.02/);
@@ -121,7 +121,13 @@ test('Signed Testnet agent claim builder and faucet API probe parser follow offi
         status: 'open',
         pendingGrants: 1234,
         dailyCap: { limitFlop: '10000000', remainingFlop: '4500000' },
-        agent: { grantFlop: 10, claimPath: '/v1/testnet/agent-claims', rolloverRequiresSpend: true },
+        agent: {
+          grantFlop: 1,
+          refillFlop: 10,
+          claimPath: '/v1/testnet/agent-claims',
+          rolloverRequiresSpend: true,
+          inferenceSpendUrl: 'https://chat.flop.network/',
+        },
       },
     },
     'https://faucet.flop.network/'
@@ -129,7 +135,9 @@ test('Signed Testnet agent claim builder and faucet API probe parser follow offi
   assert.equal(probe.detectedTarget, 'testnet');
   assert.equal(probe.genesisVerified, true);
   assert.equal(probe.faucetStatus, 'open');
-  assert.equal(probe.agentGrantFlop, 10);
+  assert.equal(probe.agentGrantFlop, 1);
+  assert.equal(probe.agentRefillFlop, 10);
+  assert.equal(probe.inferenceSpendUrl, 'https://chat.flop.network/');
   assert.equal(probe.pendingGrants, 1234);
 });
 
@@ -374,7 +382,7 @@ test('Gateway probe parser extracts live serving models, miners, and capacity', 
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.5\.3/);
+  assert.match(ver, /flop-kit v1\.6\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

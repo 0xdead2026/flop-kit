@@ -8,9 +8,9 @@
  */
 
 export const OFFICIAL_CLI = Object.freeze({
-  cliPackage: '@flop-labs/cli@0.10.4',
-  sdkPackage: '@flop-labs/sdk@0.13.1',
-  pythonSdkPackage: 'flop-sdk==0.3.2',
+  cliPackage: '@flop-labs/cli@0.10.5',
+  sdkPackage: '@flop-labs/sdk@0.14.0',
+  pythonSdkPackage: 'flop-sdk==0.5.0',
   minNodeMajor: 22,
   validatorNodeMajor: 24,
 });
@@ -31,10 +31,11 @@ export const NETWORKS = Object.freeze({
     explorer: 'https://testnet.flopscan.io/',
     faucet: 'https://faucet.flop.network/',
     gateway: 'https://gateway.testnet.flop.network',
+    broker: 'https://broker.testnet.flop.network',
     scoredNoteEn:
-      'Opening phase is UNSCORED. Earning begins only at the publicly announced finalized activation block (no backfill).',
+      'Testnet Retained Voucher Campaign (v1014042) activated on 30 Nov 2026 at block #448,897 (90-day window). Holding test FLOP earns nothing — only settled inference / miner work mints vouchers.',
     scoredNoteTr:
-      'Açılış aşaması PUANSIZDIR (unscored). Puanlama yalnızca kamuya duyurulacak kesinleşmiş aktivasyon bloğunda başlar (geriye dönük sayım yoktur).',
+      'Testnet Voucher Kampanyası (v1014042) 30 Kasım 2026 tarihinde #448,897 bloğunda açıldı (90 günlük dönem). Sadece test FLOP tutmak 0 puan verir — yalnızca gerçekleşen inference / miner işlemleri voucher üretir.',
   }),
   devnet: Object.freeze({
     id: 'devnet',
@@ -70,6 +71,8 @@ export const OFFICIAL_LINKS = Object.freeze({
   explorerDevnet: 'https://explorer.devnet.flop.network/',
   gatewayApi: 'https://api.flop.network/v1',
   gatewayTestnet: 'https://gateway.testnet.flop.network',
+  brokerTestnet: 'https://broker.testnet.flop.network',
+  chatApp: 'https://chat.flop.network/',
   mcpEndpoint: 'https://mcp.flop.network/mcp',
   technocore: 'https://technocore.chat/',
   askBot: 'https://ask.flop.finance/',

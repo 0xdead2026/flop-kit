@@ -182,7 +182,7 @@ export async function probeFaucetHealth(timeoutMs = 10000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.5.3', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     const text = await res.text();
@@ -217,26 +217,58 @@ export async function probeFaucetHealth(timeoutMs = 10000) {
   }
 }
 
-export async function probeGatewayWalletEnrollment(address, timeoutMs = 8000) {
+export async function probeGatewayWalletEnrollment(address, timeoutMs = 8000, baseUrl = OFFICIAL_LINKS.gatewayTestnet) {
   const url = assertOfficialUrl(
-    `${OFFICIAL_LINKS.gatewayTestnet}/v1/enroll/wallet/challenge?address=${encodeURIComponent(address)}`
+    `${baseUrl}/v1/enroll/wallet/challenge?address=${encodeURIComponent(address)}`
   );
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.5.3', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
     if (res.status === 200) {
       const data = await res.json().catch(() => null);
-      return { open: Boolean(data?.message), statusCode: 200, message: data?.message || null };
+      return { open: Boolean(data?.message), statusCode: 200, message: data?.message || null, baseUrl };
     }
-    return { open: false, statusCode: res.status, message: null };
+    return { open: false, statusCode: res.status, message: null, baseUrl };
   } catch (err) {
-    return { open: false, statusCode: 0, error: err?.message || String(err) };
+    return { open: false, statusCode: 0, error: err?.message || String(err), baseUrl };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function probeTestnetBroker(address, timeoutMs = 5000) {
+  const baseUrl = OFFICIAL_LINKS.brokerTestnet;
+  const healthUrl = assertOfficialUrl(`${baseUrl}/health`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(healthUrl, {
+      method: 'GET',
+      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    const healthOk = res.ok;
+    if (!healthOk) {
+      return { healthOk: false, statusCode: res.status, enrollOpen: false, message: null, baseUrl };
+    }
+    const enroll = await probeGatewayWalletEnrollment(address, timeoutMs, baseUrl);
+    return {
+      healthOk: true,
+      statusCode: res.status,
+      enrollOpen: enroll.open,
+      enrollStatus: enroll.statusCode,
+      message: enroll.message,
+      baseUrl,
+    };
+  } catch (err) {
+    return { healthOk: false, statusCode: 0, enrollOpen: false, message: null, error: err?.message || String(err), baseUrl };
   } finally {
     clearTimeout(timer);
   }
@@ -249,7 +281,7 @@ export async function findDirectOfferMiner(timeoutMs = 8000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.5.3', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.6.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return null;
@@ -281,8 +313,8 @@ async function executeGatewayEnrollAndInference({
   address,
   challengeMessage,
   gw,
+  gatewayBase = OFFICIAL_LINKS.gatewayTestnet,
 }) {
-  const gatewayBase = OFFICIAL_LINKS.gatewayTestnet;
   const expectedGenesis = NETWORKS.testnet.expectedGenesis.toLowerCase();
   const keyFile = path.join(getKeysDir(), 'testnet-gateway-key.json');
 
@@ -295,7 +327,7 @@ async function executeGatewayEnrollAndInference({
       const cached = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
       if (cached?.key && cached?.gateway === gatewayBase) {
         const me = await fetch(assertOfficialUrl(`${gatewayBase}/v1/keys/me`), {
-          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.5.3' },
+          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.6.0' },
           signal: AbortSignal.timeout(8000),
         });
         if (me.ok) {
@@ -314,7 +346,7 @@ async function executeGatewayEnrollAndInference({
     const signed = await signWithKeystore(keystorePath, password, challengeMessage);
     const enrollRes = await fetch(assertOfficialUrl(`${gatewayBase}/v1/enroll/wallet`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.5.3' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.6.0' },
       body: JSON.stringify({ address, message: challengeMessage, signature: signed.signature }),
       redirect: 'error',
       signal: AbortSignal.timeout(60000),
@@ -339,7 +371,7 @@ async function executeGatewayEnrollAndInference({
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${bearerKey}`,
-      'User-Agent': 'flop-kit/1.5.3',
+      'User-Agent': 'flop-kit/1.6.0',
     },
     body: JSON.stringify({
       model: targetModel,
@@ -511,22 +543,39 @@ export async function runAutopilot(lang = 'en', options = {}) {
         if (!spendGate.attempt) {
           console.log(`[${ts()}] [SPEND-SKIP] ${spendGate.reason}`);
         } else {
-          const [enrollProbe, directMiner] = await Promise.all([
+          if (faucet.inferenceSpendUrl) {
+            console.log(`[${ts()}] [ALERT] Faucet published inferenceSpendUrl: ${faucet.inferenceSpendUrl}`);
+          }
+          const [brokerProbe, enrollProbe, directMiner] = await Promise.all([
+            probeTestnetBroker(keystoreAddress),
             probeGatewayWalletEnrollment(keystoreAddress),
             findDirectOfferMiner(),
           ]);
 
-          if (enrollProbe.open) {
+          if (brokerProbe.healthOk) {
             console.log(
-              `[${ts()}] [ALERT] Public Testnet Gateway wallet enrollment is OPEN (HTTP 200)! Running capped inference...`
+              `[${ts()}] [ALERT] Testnet Broker (${brokerProbe.baseUrl}) is LIVE (HTTP ${brokerProbe.statusCode}, enroll=${brokerProbe.enrollStatus ?? '?'})!`
+            );
+          }
+
+          const activeEnroll = brokerProbe.enrollOpen
+            ? { open: true, message: brokerProbe.message, baseUrl: brokerProbe.baseUrl }
+            : enrollProbe.open
+              ? enrollProbe
+              : null;
+
+          if (activeEnroll) {
+            console.log(
+              `[${ts()}] [ALERT] Public Testnet wallet enrollment is OPEN on ${activeEnroll.baseUrl} (HTTP 200)! Running capped inference...`
             );
             try {
               const spent = await executeGatewayEnrollAndInference({
                 keystorePath,
                 password,
                 address: keystoreAddress,
-                challengeMessage: enrollProbe.message,
+                challengeMessage: activeEnroll.message,
                 gw,
+                gatewayBase: activeEnroll.baseUrl,
               });
               saveSpendState(keystoreAddress, {
                 ...spent,
@@ -541,7 +590,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
               }
               console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=testnet_gateway model=${spent.model} miner=${spent.miner || 'gateway'} reply=${JSON.stringify(spent.replyPreview)}`
+                `[${ts()}] [SPEND-SUCCESS] lane=testnet_gateway host=${activeEnroll.baseUrl} model=${spent.model} miner=${spent.miner || 'gateway'} reply=${JSON.stringify(spent.replyPreview)}`
               );
             } catch (err) {
               console.log(`[${ts()}] [SPEND-ERR] gateway: ${err?.message || err}`);
@@ -578,7 +627,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
             }
           } else {
             console.log(
-              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (gatewayEnroll=HTTP_${enrollProbe.statusCode}, directMiners=0, cap=${spendMaxFlop}_FLOP)`
+              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, directMiners=0, cap=${spendMaxFlop}_FLOP)`
             );
           }
         }
