@@ -217,7 +217,7 @@ export async function probeFaucetHealth(timeoutMs = 10000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
       signal: controller.signal,
     });
     const text = await res.text();
@@ -261,7 +261,7 @@ export async function probeGatewayWalletEnrollment(address, timeoutMs = 8000, ba
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -285,7 +285,7 @@ export async function probeTestnetBroker(address, timeoutMs = 5000) {
   try {
     const res = await fetch(healthUrl, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -337,7 +337,7 @@ export async function probeAccountVouchers(address, timeoutMs = 8000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, statusCode: res.status, finalizedBlock: null, agentUnits: '0', streamCount: 0 };
@@ -350,40 +350,59 @@ export async function probeAccountVouchers(address, timeoutMs = 8000) {
   }
 }
 
-export async function probeMailboxOffers(timeoutMs = 8000) {
-  const url = assertOfficialUrl(`${OFFICIAL_LINKS.mailboxTestnet}/api/session-offers?limit=50`);
+export function selectMailboxDirectOffer(json, gwModels = []) {
+  const list = Array.isArray(json?.offers)
+    ? json.offers
+    : Array.isArray(json?.data)
+      ? json.data
+      : Array.isArray(json)
+        ? json
+        : [];
+  const modelByHash = new Map();
+  for (const m of gwModels || []) {
+    if (m?.modelHash && m?.id) modelByHash.set(String(m.modelHash).toLowerCase(), m.id);
+  }
+  // Prefer venueVerified === true first
+  const sorted = [...list].sort((a, b) => Number(Boolean(b?.venueVerified)) - Number(Boolean(a?.venueVerified)));
+  for (const item of sorted) {
+    const m = item?.offer || item;
+    const facts = item?.onChainFacts;
+    if (facts && (facts.active === false || facts.blacklisted === true)) continue;
+    const rawVenue = item?.venue || m?.venue || m?.endpoint || m?.sessionEndpoint || item?.endpoint || null;
+    const endpoint = typeof rawVenue === 'string' ? rawVenue.trim() : rawVenue?.url || rawVenue?.endpoint || null;
+    const address = m?.miner || m?.minerAddress || m?.address || item?.miner || null;
+    if (address && typeof endpoint === 'string' && /^https:\/\/[a-z0-9.-]+/i.test(endpoint)) {
+      const mHash = m?.modelHash ? String(m.modelHash).toLowerCase() : null;
+      const model = m?.model || item?.model || (mHash ? modelByHash.get(mHash) : null) || null;
+      return {
+        address,
+        endpoint,
+        model,
+        modelHash: mHash,
+        venueVerified: Boolean(item?.venueVerified),
+      };
+    }
+  }
+  return null;
+}
+
+export async function probeMailboxOffers(timeoutMs = 8000, gwModels = []) {
+  const url = assertOfficialUrl(`${OFFICIAL_LINKS.mailboxTestnet}/api/session-offers?limit=100`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
       signal: controller.signal,
     });
-    if (!res.ok) return { ok: false, statusCode: res.status, miner: null };
+    if (!res.ok) return { ok: false, statusCode: res.status, offerCount: 0, miner: null };
     const json = await res.json().catch(() => null);
-    const list = Array.isArray(json?.offers)
-      ? json.offers
-      : Array.isArray(json?.data)
-        ? json.data
-        : Array.isArray(json)
-          ? json
-          : [];
-    for (const item of list) {
-      const m = item?.offer || item;
-      const endpoint = m?.endpoint || m?.sessionEndpoint || item?.endpoint || null;
-      const address = m?.miner || m?.minerAddress || m?.address || item?.miner || null;
-      if (address && typeof endpoint === 'string' && /^https:\/\/[a-z0-9.-]+/i.test(endpoint)) {
-        return {
-          ok: true,
-          statusCode: res.status,
-          miner: { address, endpoint, model: m?.model || item?.model || null },
-        };
-      }
-    }
-    return { ok: true, statusCode: res.status, miner: null };
+    const list = Array.isArray(json?.data) ? json.data : Array.isArray(json?.offers) ? json.offers : [];
+    const miner = selectMailboxDirectOffer(json, gwModels);
+    return { ok: true, statusCode: res.status, offerCount: list.length, miner };
   } catch (err) {
-    return { ok: false, statusCode: 0, miner: null, error: err?.message || String(err) };
+    return { ok: false, statusCode: 0, offerCount: 0, miner: null, error: err?.message || String(err) };
   } finally {
     clearTimeout(timer);
   }
@@ -400,7 +419,7 @@ export async function findDirectOfferMiner(timeoutMs = 8000) {
     try {
       const res = await fetch(url, {
         method: 'GET',
-        headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+        headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
         signal: controller.signal,
       });
       if (!res.ok) continue;
@@ -450,7 +469,7 @@ async function executeGatewayEnrollAndInference({
       const cached = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
       if (cached?.key && cached?.gateway === gatewayBase) {
         const me = await fetch(assertOfficialUrl(`${gatewayBase}/v1/keys/me`), {
-          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.7.0' },
+          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.7.1' },
           signal: AbortSignal.timeout(8000),
         });
         if (me.ok) {
@@ -469,7 +488,7 @@ async function executeGatewayEnrollAndInference({
     const signed = await signWithKeystore(keystorePath, password, challengeMessage);
     const enrollRes = await fetch(assertOfficialUrl(`${gatewayBase}/v1/enroll/wallet`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.7.0' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.7.1' },
       body: JSON.stringify({ address, message: challengeMessage, signature: signed.signature }),
       redirect: 'error',
       signal: AbortSignal.timeout(60000),
@@ -494,7 +513,7 @@ async function executeGatewayEnrollAndInference({
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${bearerKey}`,
-      'User-Agent': 'flop-kit/1.7.0',
+      'User-Agent': 'flop-kit/1.7.1',
     },
     body: JSON.stringify({
       model: targetModel,
@@ -676,15 +695,15 @@ export async function runAutopilot(lang = 'en', options = {}) {
             console.log(`[${ts()}] [ALERT] Faucet published inferenceSpendUrl: ${faucet.inferenceSpendUrl}`);
           }
           const [mailboxProbe, brokerProbe, enrollProbe, fallbackMiner] = await Promise.all([
-            probeMailboxOffers(),
+            probeMailboxOffers(8000, gw?.models || []),
             probeTestnetBroker(keystoreAddress),
             probeGatewayWalletEnrollment(keystoreAddress),
             findDirectOfferMiner(),
           ]);
 
-          if (mailboxProbe.ok) {
+          if (mailboxProbe.ok && mailboxProbe.miner) {
             console.log(
-              `[${ts()}] [ALERT] Testnet Mailbox (${OFFICIAL_LINKS.mailboxTestnet}) is LIVE (HTTP ${mailboxProbe.statusCode}, offerFound=${Boolean(mailboxProbe.miner)})!`
+              `[${ts()}] [ALERT] Testnet Mailbox (${OFFICIAL_LINKS.mailboxTestnet}) published a public venue (${mailboxProbe.miner.address} @ ${mailboxProbe.miner.endpoint}, verified=${mailboxProbe.miner.venueVerified})!`
             );
           }
           if (brokerProbe.healthOk) {
@@ -769,7 +788,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
             }
           } else {
             console.log(
-              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (mailbox=${mailboxProbe.statusCode ? `HTTP_${mailboxProbe.statusCode}` : 'offline'}, broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, directMiners=0, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
+              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (mailbox=${mailboxProbe.statusCode ? `HTTP_${mailboxProbe.statusCode}/offers=${mailboxProbe.offerCount}/venues=0` : 'offline'}, broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
             );
           }
         }

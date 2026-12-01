@@ -329,6 +329,7 @@ export function parseGatewayProbe(healthJson, modelsJson, safeUrl, healthStatus 
     return {
       id: m.id,
       name: m.name || m.id,
+      modelHash: xFlop.model_hash || null,
       contextLength: m.context_length ?? null,
       minerCount: uniqueMiners.size,
       capacityTpm,

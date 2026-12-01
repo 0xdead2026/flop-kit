@@ -12,6 +12,7 @@ import {
   effectiveSpendCapFlop,
   parseAccountVouchers,
   pickAgentPrompt,
+  selectMailboxDirectOffer,
   shouldAttemptAutoClaim,
   shouldAttemptAutoSpend,
   validateTestnetEnrollChallenge,
@@ -354,6 +355,21 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(parsedV.finalizedBlock, 553178);
   assert.equal(parsedV.agentUnits, '20000000000000000');
 
+  const pickedOffer = selectMailboxDirectOffer(
+    {
+      data: [
+        { offer: { miner: '5NoVenue', modelHash: '0xabc' }, venue: null, venueVerified: false },
+        { offer: { miner: '5Unverified', modelHash: '0xabc' }, venue: 'https://m1.example.com', venueVerified: false },
+        { offer: { miner: '5Verified', modelHash: '0xabc' }, venue: 'https://m2.example.com', venueVerified: true },
+      ],
+    },
+    [{ id: 'qwen/qwen3-8b', modelHash: '0xabc' }]
+  );
+  assert.equal(pickedOffer?.address, '5Verified');
+  assert.equal(pickedOffer?.endpoint, 'https://m2.example.com');
+  assert.equal(pickedOffer?.model, 'qwen/qwen3-8b');
+  assert.equal(pickedOffer?.venueVerified, true);
+
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
   const genesis = NETWORKS.testnet.expectedGenesis.toLowerCase();
@@ -410,7 +426,7 @@ test('Gateway probe parser extracts live serving models, miners, and capacity', 
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.7\.0/);
+  assert.match(ver, /flop-kit v1\.7\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
