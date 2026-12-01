@@ -217,7 +217,7 @@ export async function probeFaucetHealth(timeoutMs = 10000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     const text = await res.text();
@@ -261,7 +261,7 @@ export async function probeGatewayWalletEnrollment(address, timeoutMs = 8000, ba
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -285,7 +285,7 @@ export async function probeTestnetBroker(address, timeoutMs = 5000) {
   try {
     const res = await fetch(healthUrl, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -309,6 +309,86 @@ export async function probeTestnetBroker(address, timeoutMs = 5000) {
   }
 }
 
+export function parseAccountVouchers(json) {
+  if (!json || !Array.isArray(json.streams)) {
+    return { ok: false, finalizedBlock: null, agentUnits: '0', streamCount: 0 };
+  }
+  let agentTotal = 0n;
+  for (const s of json.streams) {
+    if (s?.source === 'Agent' && typeof s.totalUnits === 'string' && /^\d+$/.test(s.totalUnits)) {
+      agentTotal += BigInt(s.totalUnits);
+    }
+  }
+  return {
+    ok: true,
+    finalizedBlock: typeof json.finalizedBlock === 'number' ? json.finalizedBlock : null,
+    agentUnits: agentTotal.toString(),
+    streamCount: json.streams.length,
+  };
+}
+
+export async function probeAccountVouchers(address, timeoutMs = 8000) {
+  if (!address) return { ok: false, finalizedBlock: null, agentUnits: '0', streamCount: 0 };
+  const url = assertOfficialUrl(
+    `https://testnet.flopscan.io/api/accounts/${encodeURIComponent(address)}/vouchers?limit=5`
+  );
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, statusCode: res.status, finalizedBlock: null, agentUnits: '0', streamCount: 0 };
+    const json = await res.json().catch(() => null);
+    return { ...parseAccountVouchers(json), statusCode: res.status };
+  } catch (err) {
+    return { ok: false, statusCode: 0, finalizedBlock: null, agentUnits: '0', streamCount: 0, error: err?.message || String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function probeMailboxOffers(timeoutMs = 8000) {
+  const url = assertOfficialUrl(`${OFFICIAL_LINKS.mailboxTestnet}/api/session-offers?limit=50`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, statusCode: res.status, miner: null };
+    const json = await res.json().catch(() => null);
+    const list = Array.isArray(json?.offers)
+      ? json.offers
+      : Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json)
+          ? json
+          : [];
+    for (const item of list) {
+      const m = item?.offer || item;
+      const endpoint = m?.endpoint || m?.sessionEndpoint || item?.endpoint || null;
+      const address = m?.miner || m?.minerAddress || m?.address || item?.miner || null;
+      if (address && typeof endpoint === 'string' && /^https:\/\/[a-z0-9.-]+/i.test(endpoint)) {
+        return {
+          ok: true,
+          statusCode: res.status,
+          miner: { address, endpoint, model: m?.model || item?.model || null },
+        };
+      }
+    }
+    return { ok: true, statusCode: res.status, miner: null };
+  } catch (err) {
+    return { ok: false, statusCode: 0, miner: null, error: err?.message || String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function findDirectOfferMiner(timeoutMs = 8000) {
   const candidates = [
     assertOfficialUrl('https://testnet.flopscan.io/api/session-offers'),
@@ -320,7 +400,7 @@ export async function findDirectOfferMiner(timeoutMs = 8000) {
     try {
       const res = await fetch(url, {
         method: 'GET',
-        headers: { 'User-Agent': 'flop-kit/1.6.1', Accept: 'application/json' },
+        headers: { 'User-Agent': 'flop-kit/1.7.0', Accept: 'application/json' },
         signal: controller.signal,
       });
       if (!res.ok) continue;
@@ -370,7 +450,7 @@ async function executeGatewayEnrollAndInference({
       const cached = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
       if (cached?.key && cached?.gateway === gatewayBase) {
         const me = await fetch(assertOfficialUrl(`${gatewayBase}/v1/keys/me`), {
-          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.6.1' },
+          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.7.0' },
           signal: AbortSignal.timeout(8000),
         });
         if (me.ok) {
@@ -389,7 +469,7 @@ async function executeGatewayEnrollAndInference({
     const signed = await signWithKeystore(keystorePath, password, challengeMessage);
     const enrollRes = await fetch(assertOfficialUrl(`${gatewayBase}/v1/enroll/wallet`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.6.1' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.7.0' },
       body: JSON.stringify({ address, message: challengeMessage, signature: signed.signature }),
       redirect: 'error',
       signal: AbortSignal.timeout(60000),
@@ -414,7 +494,7 @@ async function executeGatewayEnrollAndInference({
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${bearerKey}`,
-      'User-Agent': 'flop-kit/1.6.1',
+      'User-Agent': 'flop-kit/1.7.0',
     },
     body: JSON.stringify({
       model: targetModel,
@@ -548,11 +628,12 @@ export async function runAutopilot(lang = 'en', options = {}) {
   try {
     while (!stopped) {
       cycle += 1;
-      const [tn, health, faucet, gw] = await Promise.all([
+      const [tn, health, faucet, gw, vouchers] = await Promise.all([
         fetchNetworkSnapshot('testnet'),
         probeFaucetHealth(),
         probeFaucetIdentity(),
         probeGatewayStatus(),
+        keystoreAddress ? probeAccountVouchers(keystoreAddress) : Promise.resolve(null),
       ]);
 
       const tnSummary = tn.ok
@@ -561,9 +642,13 @@ export async function runAutopilot(lang = 'en', options = {}) {
 
       const gwSummary = `ok=${gw.ok} models=${gw.modelCount} miners=${gw.uniqueMinerCount}`;
 
+      const voucherSummary = vouchers?.ok
+        ? ` | VOUCHERS(agent=${vouchers.agentUnits} fin=#${formatNum(vouchers.finalizedBlock)})`
+        : '';
+
       const faucetSummary = `health=${health.statusCode}/${health.status} ready=${health.ready} indexer=${health.indexerOk === false ? health.indexerReason || 'down' : health.indexerOk} queue=${faucet.pendingGrants ?? '?'} dailyLeft=${faucet.dailyRemainingFlop ?? '?'}`;
 
-      console.log(`[${ts()}] [CYCLE #${cycle}] TESTNET(${tnSummary}) | GW(${gwSummary}) | FAUCET(${faucetSummary})`);
+      console.log(`[${ts()}] [CYCLE #${cycle}] TESTNET(${tnSummary}) | GW(${gwSummary})${voucherSummary} | FAUCET(${faucetSummary})`);
 
       // Alert loudly on runtime upgrade (possible scored activation block!)
       if (tn.ok && tn.specVersion !== null) {
@@ -590,17 +675,25 @@ export async function runAutopilot(lang = 'en', options = {}) {
           if (faucet.inferenceSpendUrl) {
             console.log(`[${ts()}] [ALERT] Faucet published inferenceSpendUrl: ${faucet.inferenceSpendUrl}`);
           }
-          const [brokerProbe, enrollProbe, directMiner] = await Promise.all([
+          const [mailboxProbe, brokerProbe, enrollProbe, fallbackMiner] = await Promise.all([
+            probeMailboxOffers(),
             probeTestnetBroker(keystoreAddress),
             probeGatewayWalletEnrollment(keystoreAddress),
             findDirectOfferMiner(),
           ]);
 
+          if (mailboxProbe.ok) {
+            console.log(
+              `[${ts()}] [ALERT] Testnet Mailbox (${OFFICIAL_LINKS.mailboxTestnet}) is LIVE (HTTP ${mailboxProbe.statusCode}, offerFound=${Boolean(mailboxProbe.miner)})!`
+            );
+          }
           if (brokerProbe.healthOk) {
             console.log(
               `[${ts()}] [ALERT] Testnet Broker (${brokerProbe.baseUrl}) is LIVE (HTTP ${brokerProbe.statusCode}, enroll=${brokerProbe.enrollStatus ?? '?'})!`
             );
           }
+
+          const directMiner = mailboxProbe.miner || fallbackMiner;
 
           const activeEnroll = brokerProbe.enrollOpen
             ? { open: true, message: brokerProbe.message, baseUrl: brokerProbe.baseUrl }
@@ -676,7 +769,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
             }
           } else {
             console.log(
-              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, directMiners=0, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
+              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (mailbox=${mailboxProbe.statusCode ? `HTTP_${mailboxProbe.statusCode}` : 'offline'}, broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, directMiners=0, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
             );
           }
         }

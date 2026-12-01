@@ -9,7 +9,7 @@
 
 export const OFFICIAL_CLI = Object.freeze({
   cliPackage: '@flop-labs/cli@0.10.5',
-  sdkPackage: '@flop-labs/sdk@0.14.0',
+  sdkPackage: '@flop-labs/sdk@0.14.1',
   pythonSdkPackage: 'flop-sdk==0.5.0',
   minNodeMajor: 22,
   validatorNodeMajor: 24,
@@ -72,6 +72,8 @@ export const OFFICIAL_LINKS = Object.freeze({
   gatewayApi: 'https://api.flop.network/v1',
   gatewayTestnet: 'https://gateway.testnet.flop.network',
   brokerTestnet: 'https://broker.testnet.flop.network',
+  mailboxTestnet: 'https://mailbox.testnet.flop.network',
+  readerTestnet: 'https://testnet-reader.flop.network',
   chatApp: 'https://chat.flop.network/',
   mcpEndpoint: 'https://mcp.flop.network/mcp',
   technocore: 'https://technocore.chat/',

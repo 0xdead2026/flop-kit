@@ -10,6 +10,7 @@ import { MESSAGES, t } from '../src/i18n.js';
 import { buildOfficialSessionCommand } from '../src/modules/agent.js';
 import {
   effectiveSpendCapFlop,
+  parseAccountVouchers,
   pickAgentPrompt,
   shouldAttemptAutoClaim,
   shouldAttemptAutoSpend,
@@ -341,6 +342,18 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(effectiveSpendCapFlop(0.25, { totalCount: 1 }), 0.25);
   assert.notEqual(pickAgentPrompt(0), pickAgentPrompt(1));
 
+  const parsedV = parseAccountVouchers({
+    finalizedBlock: 553178,
+    streams: [
+      { source: 'Agent', totalUnits: '15000000000000000' },
+      { source: 'MinerInferenceFee', totalUnits: '999' },
+      { source: 'Agent', totalUnits: '5000000000000000' },
+    ],
+  });
+  assert.equal(parsedV.ok, true);
+  assert.equal(parsedV.finalizedBlock, 553178);
+  assert.equal(parsedV.agentUnits, '20000000000000000');
+
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
   const genesis = NETWORKS.testnet.expectedGenesis.toLowerCase();
@@ -397,7 +410,7 @@ test('Gateway probe parser extracts live serving models, miners, and capacity', 
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.6\.1/);
+  assert.match(ver, /flop-kit v1\.7\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
