@@ -12,6 +12,7 @@ import {
   effectiveSpendCapFlop,
   parseAccountVouchers,
   pickAgentPrompt,
+  selectChatMinerRelayRoute,
   selectMailboxDirectOffer,
   shouldAttemptAutoClaim,
   shouldAttemptAutoSpend,
@@ -94,7 +95,7 @@ test('Airdrop unlock math matches ratified protocol formulas', () => {
 
 test('Official session command builder uses session run and spend cap', () => {
   const cmd = buildOfficialSessionCommand({ network: 'testnet', maxFlop: '0.02' });
-  assert.match(cmd, /@flop-labs\/cli@0\.10\.5/);
+  assert.match(cmd, /@flop-labs\/cli@0\.10\.8/);
   assert.match(cmd, /session run/);
   assert.match(cmd, /qwen\/qwen3-14b/);
   assert.match(cmd, /--max-flop 0\.02/);
@@ -370,6 +371,21 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(pickedOffer?.model, 'qwen/qwen3-8b');
   assert.equal(pickedOffer?.venueVerified, true);
 
+  const relayRoutes = selectChatMinerRelayRoute(
+    {
+      data: [
+        { miner: '5ExpiredMinerAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now - 1000 },
+        { miner: '5LiveMinerOneAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now + 300_000 },
+        { miner: '5LiveMinerTwoAddress222222222222222222222222222', model: 'qwen/qwen3-14b', expiresAt: now + 300_000 },
+      ],
+    },
+    { totalCount: 1, nowMs: now }
+  );
+  assert.equal(relayRoutes.length, 2);
+  assert.equal(relayRoutes[0].address, '5LiveMinerTwoAddress222222222222222222222222222');
+  assert.equal(relayRoutes[0].endpoint, 'https://chat.flop.network/api/miner-session/5LiveMinerTwoAddress222222222222222222222222222');
+  assert.equal(relayRoutes[0].via, 'offer');
+
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
   const genesis = NETWORKS.testnet.expectedGenesis.toLowerCase();
@@ -426,7 +442,7 @@ test('Gateway probe parser extracts live serving models, miners, and capacity', 
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.7\.1/);
+  assert.match(ver, /flop-kit v1\.8\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

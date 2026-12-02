@@ -12,8 +12,9 @@
  *      HTTPS direct session endpoint, executes a capped 0.01 FLOP Testnet inference (rate-limited
  *      by `--spend-interval-hours`, default 6h) and unlocks the next daily faucet rollover.
  */
-import { execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { c, drawBox, formatNum } from '../ansi.js';
 import { NETWORKS, OFFICIAL_CLI, OFFICIAL_LINKS } from '../constants.js';
@@ -217,7 +218,7 @@ export async function probeFaucetHealth(timeoutMs = 10000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     const text = await res.text();
@@ -261,7 +262,7 @@ export async function probeGatewayWalletEnrollment(address, timeoutMs = 8000, ba
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -285,7 +286,7 @@ export async function probeTestnetBroker(address, timeoutMs = 5000) {
   try {
     const res = await fetch(healthUrl, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -337,7 +338,7 @@ export async function probeAccountVouchers(address, timeoutMs = 8000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, statusCode: res.status, finalizedBlock: null, agentUnits: '0', streamCount: 0 };
@@ -345,6 +346,70 @@ export async function probeAccountVouchers(address, timeoutMs = 8000) {
     return { ...parseAccountVouchers(json), statusCode: res.status };
   } catch (err) {
     return { ok: false, statusCode: 0, finalizedBlock: null, agentUnits: '0', streamCount: 0, error: err?.message || String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.now() } = {}) {
+  const list = Array.isArray(json?.data) ? json.data : [];
+  const valid = list.filter(
+    (r) =>
+      typeof r?.miner === 'string' &&
+      r.miner.length >= 20 &&
+      typeof r?.model === 'string' &&
+      r.model.length > 0 &&
+      (!Number.isFinite(r.expiresAt) || r.expiresAt > nowMs + 60_000)
+  );
+  if (!valid.length) return [];
+  const offset = Math.abs(Number(totalCount) || 0) % valid.length;
+  return [...valid.slice(offset), ...valid.slice(0, offset)].map((r) => ({
+    address: r.miner,
+    model: r.model,
+    endpoint: `https://chat.flop.network/api/miner-session/${r.miner}`,
+    indexerUrl: OFFICIAL_LINKS.mailboxTestnet,
+    enclaveKey: r.enclaveKey || null,
+    expiresAt: r.expiresAt || null,
+    venueVerified: true,
+    via: 'offer',
+  }));
+}
+
+export async function probeChatMinerRelay({ totalCount = 0, timeoutMs = 8000 } = {}) {
+  const url = assertOfficialUrl('https://chat.flop.network/api/miner-relay');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, statusCode: res.status, routeCount: 0, miner: null };
+    const json = await res.json().catch(() => null);
+    const ordered = selectChatMinerRelayRoute(json, { totalCount });
+    const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
+    // Liveness pre-check: confirm the miner answers POST /session/info-proof with matching Testnet genesis before opening a channel
+    for (const candidate of ordered.slice(0, 4)) {
+      try {
+        const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.8.0' },
+          body: JSON.stringify({ challenge: '0'.repeat(64) }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!proofRes.ok) continue;
+        const proof = await proofRes.json().catch(() => null);
+        if (String(proof?.genesis_hash || '').replace(/^0x/i, '').toLowerCase() === expectedGenesis) {
+          return { ok: true, statusCode: res.status, routeCount: ordered.length, miner: candidate };
+        }
+      } catch {
+        // try next live route
+      }
+    }
+    return { ok: true, statusCode: res.status, routeCount: ordered.length, miner: null };
+  } catch (err) {
+    return { ok: false, statusCode: 0, routeCount: 0, miner: null, error: err?.message || String(err) };
   } finally {
     clearTimeout(timer);
   }
@@ -393,7 +458,7 @@ export async function probeMailboxOffers(timeoutMs = 8000, gwModels = []) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, statusCode: res.status, offerCount: 0, miner: null };
@@ -419,7 +484,7 @@ export async function findDirectOfferMiner(timeoutMs = 8000) {
     try {
       const res = await fetch(url, {
         method: 'GET',
-        headers: { 'User-Agent': 'flop-kit/1.7.1', Accept: 'application/json' },
+        headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
         signal: controller.signal,
       });
       if (!res.ok) continue;
@@ -469,7 +534,7 @@ async function executeGatewayEnrollAndInference({
       const cached = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
       if (cached?.key && cached?.gateway === gatewayBase) {
         const me = await fetch(assertOfficialUrl(`${gatewayBase}/v1/keys/me`), {
-          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.7.1' },
+          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.8.0' },
           signal: AbortSignal.timeout(8000),
         });
         if (me.ok) {
@@ -488,7 +553,7 @@ async function executeGatewayEnrollAndInference({
     const signed = await signWithKeystore(keystorePath, password, challengeMessage);
     const enrollRes = await fetch(assertOfficialUrl(`${gatewayBase}/v1/enroll/wallet`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.7.1' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.8.0' },
       body: JSON.stringify({ address, message: challengeMessage, signature: signed.signature }),
       redirect: 'error',
       signal: AbortSignal.timeout(60000),
@@ -513,7 +578,7 @@ async function executeGatewayEnrollAndInference({
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${bearerKey}`,
-      'User-Agent': 'flop-kit/1.7.1',
+      'User-Agent': 'flop-kit/1.8.0',
     },
     body: JSON.stringify({
       model: targetModel,
@@ -537,61 +602,172 @@ async function executeGatewayEnrollAndInference({
   };
 }
 
-function executeDirectSessionSpend({
+async function startLoopbackSessionRelay(targetBaseUrl) {
+  const safeBase = assertOfficialUrl(targetBaseUrl).replace(/\/+$/, '');
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (!/^\/session\/[a-z-]+$/.test(req.url || '')) {
+        res.writeHead(404);
+        res.end('not found');
+        return;
+      }
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const bodyBuf = Buffer.concat(chunks);
+      const upstreamUrl = assertOfficialUrl(`${safeBase}${req.url}`);
+      const fwdHeaders = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        const lk = k.toLowerCase();
+        if (lk === 'host' || lk === 'connection' || lk === 'content-length') continue;
+        fwdHeaders[k] = v;
+      }
+      const up = await fetch(upstreamUrl, {
+        method: req.method,
+        headers: fwdHeaders,
+        body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyBuf,
+        redirect: 'error',
+        signal: AbortSignal.timeout(120000),
+      });
+      const outHeaders = {};
+      for (const [k, v] of up.headers.entries()) {
+        const lk = k.toLowerCase();
+        if (lk === 'transfer-encoding' || lk === 'content-encoding') continue;
+        outHeaders[k] = v;
+      }
+      res.writeHead(up.status, outHeaders);
+      if (up.body) {
+        for await (const chunk of up.body) res.write(chunk);
+      }
+      res.end();
+    } catch (err) {
+      if (!res.headersSent) res.writeHead(502);
+      res.end(String(err?.message || err));
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address();
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+async function executeDirectSessionSpend({
   keystorePath,
   passwordEnvName,
   miner,
   endpoint,
+  indexerUrl = OFFICIAL_LINKS.mailboxTestnet,
+  via = 'offer',
   model,
   maxFlop,
   prompt = AGENT_INFERENCE_PROMPTS[0],
 }) {
-  const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
-  const cliArgs = [
-    '--yes',
-    '--package',
-    OFFICIAL_CLI.cliPackage,
-    'flop',
-    '--network',
-    'testnet',
-    '--rpc-timeout',
-    '25000',
-    '--keystore',
-    keystorePath,
-    '--password-env',
-    passwordEnvName,
-    'session',
-    'run',
-    '--miner',
-    miner,
-    '--endpoint',
-    endpoint,
-    '--model',
-    model,
-    '--prompt',
-    prompt,
-    '--max-flop',
-    String(maxFlop),
-    '--max-tokens',
-    '256',
-    '--via',
-    'auto',
-    '--json',
-  ];
-  const execArgs = process.platform === 'win32' ? ['/d', '/s', '/c', 'npx', ...cliArgs] : cliArgs;
-  const out = execFileSync(execBin, execArgs, {
-    encoding: 'utf8',
-    timeout: 120000,
-    windowsHide: true,
-  });
-  return {
-    lane: 'direct_session_run',
-    miner,
-    endpoint,
-    model,
-    maxFlop,
-    output: out.trim().slice(0, 300),
-  };
+  const parsedEndpoint = new URL(assertOfficialUrl(endpoint));
+  const needsLoopbackRelay = parsedEndpoint.pathname && parsedEndpoint.pathname !== '/';
+  const relay = needsLoopbackRelay ? await startLoopbackSessionRelay(endpoint) : null;
+
+  try {
+    const effectiveEndpoint = relay ? relay.url : endpoint;
+    const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
+    const cliArgs = [
+      '--yes',
+      '--package',
+      OFFICIAL_CLI.cliPackage,
+      'flop',
+      '--network',
+      'testnet',
+      '--rpc-timeout',
+      '25000',
+      '--keystore',
+      keystorePath,
+      '--password-env',
+      passwordEnvName,
+      'session',
+      'run',
+      '--miner',
+      miner,
+      '--endpoint',
+      effectiveEndpoint,
+      '--indexer',
+      indexerUrl,
+      '--model',
+      model,
+      '--prompt',
+      prompt,
+      '--max-flop',
+      String(maxFlop),
+      '--max-tokens',
+      '128',
+      '--via',
+      via,
+      '--json',
+    ];
+    const execArgs = process.platform === 'win32' ? ['/d', '/s', '/c', 'npx', ...cliArgs] : cliArgs;
+
+    const { stdout, stderr, exitCode } = await new Promise((resolve, reject) => {
+      const child = spawn(execBin, execArgs, {
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let out = '';
+      let err = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        reject(new Error('Direct session run timed out after 480s'));
+      }, 480000);
+      child.stdout.on('data', (d) => {
+        out += d.toString();
+      });
+      child.stderr.on('data', (d) => {
+        err += d.toString();
+      });
+      child.once('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.once('close', (code) => {
+        clearTimeout(timer);
+        resolve({ stdout: out, stderr: err, exitCode: code ?? 1 });
+      });
+    });
+
+    if (exitCode !== 0) {
+      throw new Error((stderr || stdout || `exit ${exitCode}`).trim().slice(0, 350));
+    }
+
+    let parsed = null;
+    try {
+      const jsonStart = stdout.indexOf('{');
+      if (jsonStart >= 0) parsed = JSON.parse(stdout.slice(jsonStart));
+    } catch {
+      parsed = null;
+    }
+
+    return {
+      lane: 'direct_session_run',
+      miner,
+      endpoint,
+      model,
+      maxFlop,
+      channel: parsed?.channel || null,
+      settleTx: parsed?.settle_tx || null,
+      cooperative: Boolean(parsed?.cooperative),
+      verifiedTurns: parsed?.verified_turns ?? 1,
+      completionTokens: parsed?.completion_tokens ?? null,
+      replyPreview: parsed?.reply ? String(parsed.reply).trim().slice(0, 100) : stdout.trim().slice(0, 120),
+    };
+  } finally {
+    if (relay) await relay.close();
+  }
 }
 
 function ts() {
@@ -662,7 +838,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
       const gwSummary = `ok=${gw.ok} models=${gw.modelCount} miners=${gw.uniqueMinerCount}`;
 
       const voucherSummary = vouchers?.ok
-        ? ` | VOUCHERS(agent=${vouchers.agentUnits} fin=#${formatNum(vouchers.finalizedBlock)})`
+        ? ` | VOUCHERS(agent=${(Number(BigInt(vouchers.agentUnits || '0')) / 1e18).toFixed(4)} fin=#${formatNum(vouchers.finalizedBlock)})`
         : '';
 
       const faucetSummary = `health=${health.statusCode}/${health.status} ready=${health.ready} indexer=${health.indexerOk === false ? health.indexerReason || 'down' : health.indexerOk} queue=${faucet.pendingGrants ?? '?'} dailyLeft=${faucet.dailyRemainingFlop ?? '?'}`;
@@ -694,13 +870,19 @@ export async function runAutopilot(lang = 'en', options = {}) {
           if (faucet.inferenceSpendUrl) {
             console.log(`[${ts()}] [ALERT] Faucet published inferenceSpendUrl: ${faucet.inferenceSpendUrl}`);
           }
-          const [mailboxProbe, brokerProbe, enrollProbe, fallbackMiner] = await Promise.all([
+          const [relayProbe, mailboxProbe, brokerProbe, enrollProbe, fallbackMiner] = await Promise.all([
+            probeChatMinerRelay({ totalCount: spendState?.totalCount || 0 }),
             probeMailboxOffers(8000, gw?.models || []),
             probeTestnetBroker(keystoreAddress),
             probeGatewayWalletEnrollment(keystoreAddress),
             findDirectOfferMiner(),
           ]);
 
+          if (relayProbe.ok && relayProbe.miner) {
+            console.log(
+              `[${ts()}] [ALERT] FLOP Chat Miner Relay is LIVE (${relayProbe.routeCount} routes; verified live miner ${relayProbe.miner.address} · ${relayProbe.miner.model})!`
+            );
+          }
           if (mailboxProbe.ok && mailboxProbe.miner) {
             console.log(
               `[${ts()}] [ALERT] Testnet Mailbox (${OFFICIAL_LINKS.mailboxTestnet}) published a public venue (${mailboxProbe.miner.address} @ ${mailboxProbe.miner.endpoint}, verified=${mailboxProbe.miner.venueVerified})!`
@@ -712,7 +894,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
             );
           }
 
-          const directMiner = mailboxProbe.miner || fallbackMiner;
+          const directMiner = relayProbe.miner || mailboxProbe.miner || fallbackMiner;
 
           const activeEnroll = brokerProbe.enrollOpen
             ? { open: true, message: brokerProbe.message, baseUrl: brokerProbe.baseUrl }
@@ -761,11 +943,13 @@ export async function runAutopilot(lang = 'en', options = {}) {
               `[${ts()}] [ALERT] Public direct-offer miner found (${directMiner.address} @ ${directMiner.endpoint})! Running ${txCapFlop} FLOP session...`
             );
             try {
-              const spent = executeDirectSessionSpend({
+              const spent = await executeDirectSessionSpend({
                 keystorePath,
                 passwordEnvName,
                 miner: directMiner.address,
                 endpoint: directMiner.endpoint,
+                indexerUrl: directMiner.indexerUrl || OFFICIAL_LINKS.mailboxTestnet,
+                via: directMiner.via || 'offer',
                 model: targetModel,
                 maxFlop: txCapFlop,
                 prompt,
@@ -781,14 +965,14 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
               }
               console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=direct_session_run miner=${directMiner.address} maxFlop=${txCapFlop} txCount=${(spendState?.totalCount || 0) + 1}`
+                `[${ts()}] [SPEND-SUCCESS] lane=direct_session_run miner=${directMiner.address} maxFlop=${txCapFlop} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
               );
             } catch (err) {
               console.log(`[${ts()}] [SPEND-ERR] direct_session: ${err?.message || err}`);
             }
           } else {
             console.log(
-              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (mailbox=${mailboxProbe.statusCode ? `HTTP_${mailboxProbe.statusCode}/offers=${mailboxProbe.offerCount}/venues=0` : 'offline'}, broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, gatewayEnroll=HTTP_${enrollProbe.statusCode}, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
+              `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (relay=${relayProbe.statusCode ? `HTTP_${relayProbe.statusCode}/routes=${relayProbe.routeCount}` : 'offline'}, mailbox=${mailboxProbe.statusCode ? `HTTP_${mailboxProbe.statusCode}/offers=${mailboxProbe.offerCount}/venues=0` : 'offline'}, broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
             );
           }
         }

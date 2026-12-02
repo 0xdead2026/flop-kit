@@ -8,7 +8,7 @@
  */
 
 export const OFFICIAL_CLI = Object.freeze({
-  cliPackage: '@flop-labs/cli@0.10.5',
+  cliPackage: '@flop-labs/cli@0.10.8',
   sdkPackage: '@flop-labs/sdk@0.14.1',
   pythonSdkPackage: 'flop-sdk==0.5.0',
   minNodeMajor: 22,
