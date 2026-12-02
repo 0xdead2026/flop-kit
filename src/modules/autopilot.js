@@ -1066,7 +1066,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         }
       }
 
-      // 2) Automated daily 10 FLOP Testnet faucet claim (with brief backoff retries on 503 faucet_busy)
+      // 2) Automated daily 10 FLOP Testnet faucet claim (single polite attempt per tick to avoid HTTP 429)
       if (walletReady && keystoreAddress) {
         const savedState = loadSavedClaimState(keystoreAddress);
         const decision = shouldAttemptAutoClaim({ health, faucet, savedState });
@@ -1074,32 +1074,22 @@ export async function runAutopilot(lang = 'en', options = {}) {
         if (!decision.attempt) {
           console.log(`[${ts()}] [CLAIM-SKIP] ${decision.reason}`);
         } else {
-          const maxAttempts = 3;
-          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-            console.log(
-              `[${ts()}] [CLAIM-TRY] Faucet is READY (attempt ${attempt}/${maxAttempts}) — submitting signed 10 $FLOP claim for ${keystoreAddress}...`
-            );
-            try {
-              const res = await submitSignedTestnetClaim({ keystorePath, password });
-              if (res.ok) {
-                console.log(
-                  `[${ts()}] [CLAIM-SUCCESS] 10 test $FLOP submitted! address=${res.address} nonce=${res.nonce} txHash=${res.response?.txHash || 'pending'}`
-                );
-                break;
-              }
-              const reason = res.response?.reason || 'error';
+          console.log(
+            `[${ts()}] [CLAIM-TRY] Faucet is READY — submitting signed 10 $FLOP claim for ${keystoreAddress}...`
+          );
+          try {
+            const res = await submitSignedTestnetClaim({ keystorePath, password });
+            if (res.ok) {
               console.log(
-                `[${ts()}] [CLAIM-WAIT] http=${res.httpStatus} reason=${reason} nonce=${res.nonce} msg=${res.response?.error || 'see response'}`
+                `[${ts()}] [CLAIM-SUCCESS] 10 test $FLOP submitted! address=${res.address} nonce=${res.nonce} txHash=${res.response?.txHash || 'pending'}`
               );
-              if (res.httpStatus === 503 && reason === 'faucet_busy' && attempt < maxAttempts && !stopped) {
-                await new Promise((r) => setTimeout(r, 6000));
-                continue;
-              }
-              break;
-            } catch (err) {
-              console.log(`[${ts()}] [CLAIM-ERR] ${err?.message || err}`);
-              break;
+            } else {
+              console.log(
+                `[${ts()}] [CLAIM-WAIT] http=${res.httpStatus} reason=${res.response?.reason || 'error'} nonce=${res.nonce} msg=${res.response?.error || 'see response'}`
+              );
             }
+          } catch (err) {
+            console.log(`[${ts()}] [CLAIM-ERR] ${err?.message || err}`);
           }
         }
       }
