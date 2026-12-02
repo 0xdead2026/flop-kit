@@ -130,6 +130,61 @@ export function shouldAttemptAutoClaim({ health, faucet, savedState, nowMs = Dat
   return { attempt: true, reason: 'faucet_ready' };
 }
 
+export function shouldProbeFaucet({
+  savedState,
+  nowMs = Date.now(),
+  minIntervalMinutes = 20,
+  rateLimitBackoffMinutes = 35,
+}) {
+  if (!savedState) return { probe: true, reason: 'no_saved_state' };
+
+  if (savedState.status === 'agent_spend_missing' || savedState.status === 'rollover_spend_required') {
+    return { probe: false, reason: `awaiting_onchain_spend (${savedState.status})` };
+  }
+
+  const cooldownStatuses = new Set(['ip_cooldown', 'address_cooldown']);
+  const successStatuses = new Set(['submitted', 'included', 'confirmed', 'completed', 'ok']);
+  const isGrantCooldown =
+    savedState.status !== 'spend_completed' &&
+    savedState.status !== 'grant_pending' &&
+    Boolean(savedState.txHash) &&
+    (!savedState.status || successStatuses.has(savedState.status));
+  const isServerCooldown = cooldownStatuses.has(savedState.status);
+  if (isGrantCooldown || isServerCooldown) {
+    const refIso = isGrantCooldown
+      ? savedState.lastGrantAt || savedState.updatedAt || ''
+      : savedState.updatedAt || '';
+    const refMs = Date.parse(refIso);
+    if (Number.isFinite(refMs) && nowMs - refMs < COOLDOWN_MS) {
+      const hoursLeft = ((COOLDOWN_MS - (nowMs - refMs)) / 3600000).toFixed(1);
+      return { probe: false, reason: `cooldown_active (${hoursLeft}h left)` };
+    }
+  }
+
+  const isRateLimited =
+    savedState.httpStatus === 429 ||
+    savedState.status === 'http_429' ||
+    savedState.lastHealthHttp === 429;
+  if (isRateLimited) {
+    const refMs = Date.parse(savedState.lastFaucetProbeAt || savedState.updatedAt || '');
+    const waitMs = rateLimitBackoffMinutes * 60_000;
+    if (Number.isFinite(refMs) && nowMs - refMs < waitMs) {
+      const minsLeft = Math.ceil((waitMs - (nowMs - refMs)) / 60_000);
+      return { probe: false, reason: `faucet_429_backoff (${minsLeft}m left)` };
+    }
+  }
+
+  const lastProbeIso = savedState.lastFaucetProbeAt || (savedState.status === 'faucet_busy' ? savedState.updatedAt : '');
+  const lastProbeMs = Date.parse(lastProbeIso || '');
+  const minWaitMs = minIntervalMinutes * 60_000;
+  if (Number.isFinite(lastProbeMs) && nowMs - lastProbeMs < minWaitMs) {
+    const minsLeft = Math.ceil((minWaitMs - (nowMs - lastProbeMs)) / 60_000);
+    return { probe: false, reason: `faucet_poll_interval (${minsLeft}m left)` };
+  }
+
+  return { probe: true, reason: 'due' };
+}
+
 export const AGENT_INFERENCE_PROMPTS = Object.freeze([
   'Explain in three concise bullet points how hash time-locked compute channels prevent miner non-delivery.',
   'Summarize the difference between BF16 and FP8 quantization for transformer inference throughput in 4 sentences.',
@@ -876,14 +931,31 @@ export async function runAutopilot(lang = 'en', options = {}) {
   try {
     while (!stopped) {
       cycle += 1;
+      const initialClaimState = keystoreAddress ? loadSavedClaimState(keystoreAddress) : null;
+      const faucetProbeGate = walletReady && keystoreAddress
+        ? shouldProbeFaucet({ savedState: initialClaimState })
+        : { probe: true, reason: 'monitor_mode' };
+
       const [tn, health, faucet, gw, vouchers, balance] = await Promise.all([
         fetchNetworkSnapshot('testnet'),
-        probeFaucetHealth(),
-        probeFaucetIdentity(),
+        faucetProbeGate.probe ? probeFaucetHealth() : Promise.resolve(null),
+        faucetProbeGate.probe ? probeFaucetIdentity() : Promise.resolve(null),
         probeGatewayStatus(),
         keystoreAddress ? probeAccountVouchers(keystoreAddress) : Promise.resolve(null),
         keystoreAddress ? fetchAccountBalance(keystoreAddress, 'testnet') : Promise.resolve(null),
       ]);
+
+      if (faucetProbeGate.probe && walletReady && keystoreAddress && health) {
+        const currentSaved = loadSavedClaimState(keystoreAddress) || {
+          network: 'testnet',
+          address: keystoreAddress,
+        };
+        saveClaimState(keystoreAddress, {
+          ...currentSaved,
+          lastFaucetProbeAt: new Date().toISOString(),
+          lastHealthHttp: health.statusCode,
+        });
+      }
 
       const tnSummary = tn.ok
         ? `block=#${formatNum(tn.bestBlock)} spec=v${tn.specVersion} genesis=${tn.genesisVerified ? 'OK' : 'MISMATCH'} peers=${tn.peers}`
@@ -899,7 +971,9 @@ export async function runAutopilot(lang = 'en', options = {}) {
         ? ` | VOUCHERS(agent=${(Number(BigInt(vouchers.agentUnits || '0')) / 1e18).toFixed(4)} fin=#${formatNum(vouchers.finalizedBlock)})`
         : '';
 
-      const faucetSummary = `health=${health.statusCode}/${health.status} ready=${health.ready} indexer=${health.indexerOk === false ? health.indexerReason || 'down' : health.indexerOk} queue=${faucet.pendingGrants ?? '?'} dailyLeft=${faucet.dailyRemainingFlop ?? '?'}`;
+      const faucetSummary = faucetProbeGate.probe && health && faucet
+        ? `health=${health.statusCode}/${health.status} ready=${health.ready} indexer=${health.indexerOk === false ? health.indexerReason || 'down' : health.indexerOk} queue=${faucet.pendingGrants ?? '?'} dailyLeft=${faucet.dailyRemainingFlop ?? '?'}`
+        : `skipped=${faucetProbeGate.reason}`;
 
       console.log(`[${ts()}] [CYCLE #${cycle}] TESTNET(${tnSummary}) | GW(${gwSummary})${balSummary}${voucherSummary} | FAUCET(${faucetSummary})`);
 
@@ -933,7 +1007,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         } else if (!capCheck.allow) {
           console.log(`[${ts()}] [SPEND-SKIP] ${capCheck.reason}`);
         } else {
-          if (faucet.inferenceSpendUrl) {
+          if (faucet?.inferenceSpendUrl) {
             console.log(`[${ts()}] [ALERT] Faucet published inferenceSpendUrl: ${faucet.inferenceSpendUrl}`);
           }
           const rotationIdx = (spendState?.totalCount || 0) + (spendState?.consecutiveErrors || 0);
@@ -1066,30 +1140,42 @@ export async function runAutopilot(lang = 'en', options = {}) {
         }
       }
 
-      // 2) Automated daily 10 FLOP Testnet faucet claim (single polite attempt per tick to avoid HTTP 429)
+      // 2) Automated daily 10 FLOP Testnet faucet claim (polite spaced polling to avoid HTTP 429)
       if (walletReady && keystoreAddress) {
-        const savedState = loadSavedClaimState(keystoreAddress);
-        const decision = shouldAttemptAutoClaim({ health, faucet, savedState });
-
-        if (!decision.attempt) {
-          console.log(`[${ts()}] [CLAIM-SKIP] ${decision.reason}`);
+        if (!faucetProbeGate.probe) {
+          console.log(`[${ts()}] [CLAIM-SKIP] ${faucetProbeGate.reason}`);
         } else {
-          console.log(
-            `[${ts()}] [CLAIM-TRY] Faucet is READY — submitting signed 10 $FLOP claim for ${keystoreAddress}...`
-          );
-          try {
-            const res = await submitSignedTestnetClaim({ keystorePath, password });
-            if (res.ok) {
-              console.log(
-                `[${ts()}] [CLAIM-SUCCESS] 10 test $FLOP submitted! address=${res.address} nonce=${res.nonce} txHash=${res.response?.txHash || 'pending'}`
-              );
-            } else {
-              console.log(
-                `[${ts()}] [CLAIM-WAIT] http=${res.httpStatus} reason=${res.response?.reason || 'error'} nonce=${res.nonce} msg=${res.response?.error || 'see response'}`
-              );
+          const savedState = loadSavedClaimState(keystoreAddress);
+          const decision = shouldAttemptAutoClaim({ health, faucet, savedState });
+
+          if (!decision.attempt) {
+            console.log(`[${ts()}] [CLAIM-SKIP] ${decision.reason}`);
+          } else {
+            console.log(
+              `[${ts()}] [CLAIM-TRY] Faucet is READY — submitting signed 10 $FLOP claim for ${keystoreAddress}...`
+            );
+            try {
+              const res = await submitSignedTestnetClaim({ keystorePath, password });
+              const afterSaved = loadSavedClaimState(keystoreAddress);
+              if (afterSaved) {
+                saveClaimState(keystoreAddress, {
+                  ...afterSaved,
+                  lastFaucetProbeAt: new Date().toISOString(),
+                  lastHealthHttp: health?.statusCode ?? null,
+                });
+              }
+              if (res.ok) {
+                console.log(
+                  `[${ts()}] [CLAIM-SUCCESS] 10 test $FLOP submitted! address=${res.address} nonce=${res.nonce} txHash=${res.response?.txHash || 'pending'}`
+                );
+              } else {
+                console.log(
+                  `[${ts()}] [CLAIM-WAIT] http=${res.httpStatus} reason=${res.response?.reason || 'error'} nonce=${res.nonce} msg=${res.response?.error || 'see response'}`
+                );
+              }
+            } catch (err) {
+              console.log(`[${ts()}] [CLAIM-ERR] ${err?.message || err}`);
             }
-          } catch (err) {
-            console.log(`[${ts()}] [CLAIM-ERR] ${err?.message || err}`);
           }
         }
       }

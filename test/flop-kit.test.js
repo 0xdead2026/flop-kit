@@ -18,6 +18,7 @@ import {
   selectMailboxDirectOffer,
   shouldAttemptAutoClaim,
   shouldAttemptAutoSpend,
+  shouldProbeFaucet,
   validateTestnetEnrollChallenge,
 } from '../src/modules/autopilot.js';
 import {
@@ -317,6 +318,36 @@ test('Autopilot claim gate enforces health readiness, verified testnet, and 24h 
     }).attempt,
     true
   );
+
+  // Polite faucet probe gate enforces 20m spacing and 35m backoff after HTTP 429
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: { status: 'http_429', httpStatus: 429, lastFaucetProbeAt: '2026-11-25T23:40:00Z' },
+      nowMs: now,
+    }).probe,
+    false
+  );
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: { status: 'http_429', httpStatus: 429, lastFaucetProbeAt: '2026-11-25T23:20:00Z' },
+      nowMs: now,
+    }).probe,
+    true
+  );
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: { status: 'faucet_busy', lastFaucetProbeAt: '2026-11-25T23:50:00Z' },
+      nowMs: now,
+    }).probe,
+    false
+  );
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: { status: 'faucet_busy', lastFaucetProbeAt: '2026-11-25T23:35:00Z' },
+      nowMs: now,
+    }).probe,
+    true
+  );
 });
 
 test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validator work strictly', () => {
@@ -517,7 +548,7 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.9\.0/);
+  assert.match(ver, /flop-kit v1\.9\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

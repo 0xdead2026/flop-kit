@@ -21,7 +21,6 @@ import { OFFICIAL_CLI } from '../constants.js';
 import {
   fetchAccountBalance,
   fetchNetworkSnapshot,
-  probeFaucetIdentity,
   probeGatewayStatus,
 } from '../rpc.js';
 import { getKeysDir } from './agent.js';
@@ -29,7 +28,6 @@ import {
   loadSpendState,
   probeAccountVouchers,
   probeChatMinerRelay,
-  probeFaucetHealth,
   resolveActiveCliPackage,
 } from './autopilot.js';
 import { loadSavedClaimState } from './claim.js';
@@ -407,11 +405,10 @@ export async function runWatcher(lang = 'en', options = {}) {
       const envCli = readCliPackageFromEnvFile(envFilePath);
       let activeCliPackage = envCli || resolveActiveCliPackage();
 
-      const [registry, tn, health, faucet, gw, relay, balance, vouchers] = await Promise.all([
+      // Avoid redundant faucet.flop.network hits from the watcher; autopilot owns polite faucet polling
+      const [registry, tn, gw, relay, balance, vouchers] = await Promise.all([
         fetchOfficialRegistryVersions(),
         fetchNetworkSnapshot('testnet'),
-        probeFaucetHealth(),
-        probeFaucetIdentity(),
         probeGatewayStatus(),
         probeChatMinerRelay({ totalCount: 0 }),
         keystoreAddress ? fetchAccountBalance(keystoreAddress, 'testnet') : Promise.resolve(null),
@@ -440,10 +437,10 @@ export async function runWatcher(lang = 'en', options = {}) {
         gatewayMiners: gw.ok ? gw.uniqueMinerCount : prev?.gatewayMiners ?? null,
         gatewayModels: gw.ok ? gw.modelCount : prev?.gatewayModels ?? null,
         relayRoutes: relay.ok ? relay.routeCount : 0,
-        faucetStatus: faucet.ok ? faucet.faucetStatus : null,
-        faucetQueue: faucet.ok ? faucet.pendingGrants : null,
-        faucetHealth: health.status,
-        inferenceSpendUrl: faucet.inferenceSpendUrl || null,
+        faucetStatus: claimState?.status || prev?.faucetStatus || null,
+        faucetQueue: prev?.faucetQueue ?? null,
+        faucetHealth: claimState?.lastHealthHttp ?? prev?.faucetHealth ?? null,
+        inferenceSpendUrl: prev?.inferenceSpendUrl || null,
         freeFlop: balance?.ok ? balance.freeFlop : prev?.freeFlop ?? null,
         nonce: balance?.ok ? balance.nonce : prev?.nonce ?? null,
         agentVoucherFlop,
