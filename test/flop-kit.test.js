@@ -12,6 +12,8 @@ import {
   effectiveSpendCapFlop,
   parseAccountVouchers,
   pickAgentPrompt,
+  resolveActiveCliPackage,
+  resolveBalanceAdjustedSpendCap,
   selectChatMinerRelayRoute,
   selectMailboxDirectOffer,
   shouldAttemptAutoClaim,
@@ -38,7 +40,16 @@ import {
 import { formatObservationReceipt } from '../src/modules/validator.js';
 import { classifyUrl } from '../src/modules/verify.js';
 import {
+  compareSemver,
+  diffWatcherSnapshots,
+  readCliPackageFromEnvFile,
+  validateOfficialCliVersion,
+  writeWatcherEnvFile,
+} from '../src/modules/watcher.js';
+import {
   assertOfficialUrl,
+  buildSystemAccountStorageKey,
+  decodeSystemAccountStorage,
   hexBlockToNumber,
   isOfficialFlopHost,
   parseFaucetApiProbe,
@@ -374,9 +385,9 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   const relayRoutes = selectChatMinerRelayRoute(
     {
       data: [
-        { miner: '5ExpiredMinerAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now - 1000 },
-        { miner: '5LiveMinerOneAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now + 300_000 },
-        { miner: '5LiveMinerTwoAddress222222222222222222222222222', model: 'qwen/qwen3-14b', expiresAt: now + 300_000 },
+        { miner: '5ExpiredMinerAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now - 10_000 },
+        { miner: '5LiveMinerOneAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now + 35_000 },
+        { miner: '5LiveMinerTwoAddress222222222222222222222222222', model: 'qwen/qwen3-14b', expiresAt: now + 62_000 },
       ],
     },
     { totalCount: 1, nowMs: now }
@@ -385,6 +396,15 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(relayRoutes[0].address, '5LiveMinerTwoAddress222222222222222222222222222');
   assert.equal(relayRoutes[0].endpoint, 'https://chat.flop.network/api/miner-session/5LiveMinerTwoAddress222222222222222222222222222');
   assert.equal(relayRoutes[0].via, 'offer');
+
+  // Balance-adjusted spend cap protects gas reserve and scales down smoothly near reserve floor
+  assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: 9.0, minBalanceFlop: 0.3 }).capFlop, 0.15);
+  assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: 0.42, minBalanceFlop: 0.3 }).capFlop, 0.065);
+  assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: 0.32, minBalanceFlop: 0.3 }).allow, false);
+
+  // Active CLI override only accepts official @flop-labs/cli@semver
+  assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: '@flop-labs/cli@0.10.9' }), '@flop-labs/cli@0.10.9');
+  assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: 'evil-pkg@1.0.0; rm -rf /' }), '@flop-labs/cli@0.10.8');
 
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
@@ -440,9 +460,64 @@ test('Gateway probe parser extracts live serving models, miners, and capacity', 
   assert.equal(parsed.models[0].capacityTpm, 29238335);
 });
 
+test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher diff/env work cleanly', () => {
+  // Alice dev address well-known Substrate System.Account key
+  const aliceKey = buildSystemAccountStorageKey('5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY');
+  assert.equal(
+    aliceKey,
+    '0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9de1e86a9a8c739864cf3cc5ec2bea59fd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d'
+  );
+  const emptyAcc = decodeSystemAccountStorage(null);
+  assert.equal(emptyAcc.freeFlop, 0);
+  assert.equal(emptyAcc.nonce, 0);
+
+  // Watcher semver, snapshot diffs, and atomic env-file roundtrip
+  assert.equal(validateOfficialCliVersion('0.10.9'), true);
+  assert.equal(validateOfficialCliVersion('0.10.9; whoami'), false);
+  assert.equal(compareSemver('0.10.9', '0.10.8'), 1);
+  assert.equal(compareSemver('0.10.8', '0.10.8'), 0);
+  assert.equal(compareSemver('0.10.7', '0.10.8'), -1);
+
+  const events = diffWatcherSnapshots(
+    {
+      registry: { cliLatest: '0.10.8', sdkLatest: '0.14.1', pythonSdkLatest: '0.5.0' },
+      specVersion: 1014042,
+      freeFlop: 1.2,
+      agentVoucherFlop: 0.01,
+      spendCount: 1,
+      consecutiveSpendErrors: 0,
+    },
+    {
+      registry: { cliLatest: '0.10.9', sdkLatest: '0.14.2', pythonSdkLatest: '0.5.0' },
+      specVersion: 1014043,
+      freeFlop: 11.2,
+      agentVoucherFlop: 0.16,
+      spendCount: 2,
+      consecutiveSpendErrors: 0,
+    }
+  );
+  const types = new Set(events.map((e) => e.type));
+  assert.ok(types.has('cli_release_detected'));
+  assert.ok(types.has('sdk_release_detected'));
+  assert.ok(types.has('runtime_upgraded'));
+  assert.ok(types.has('balance_refilled'));
+  assert.ok(types.has('vouchers_increased'));
+  assert.ok(types.has('spend_count_increased'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-kit-watcher-'));
+  try {
+    const envPath = path.join(tmpDir, 'watcher.env');
+    writeWatcherEnvFile(envPath, { cliPackage: '@flop-labs/cli@0.10.9' });
+    assert.equal(readCliPackageFromEnvFile(envPath), '@flop-labs/cli@0.10.9');
+    assert.throws(() => writeWatcherEnvFile(envPath, { cliPackage: 'bad-pkg@1.0.0' }), /non-official/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.8\.0/);
+  assert.match(ver, /flop-kit v1\.9\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

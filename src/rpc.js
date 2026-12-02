@@ -152,7 +152,7 @@ export async function fetchNetworkSnapshot(networkKey = 'testnet') {
       }
     }
 
-    const [
+    let [
       genesisHash,
       bestHeader,
       finalizedHash,
@@ -160,6 +160,14 @@ export async function fetchNetworkSnapshot(networkKey = 'testnet') {
       chainName,
       health,
     ] = results;
+
+    if (!genesisHash && bestHeader) {
+      try {
+        genesisHash = await jsonRpcCall(net.rpcHttp, 'chain_getBlockHash', [0]);
+      } catch {
+        // keep null if retry also fails
+      }
+    }
 
     if (!genesisHash && !bestHeader) {
       throw new Error('RPC returned empty response');
@@ -357,7 +365,7 @@ export function parseGatewayProbe(healthJson, modelsJson, safeUrl, healthStatus 
   };
 }
 
-export async function probeGatewayStatus(timeoutMs = 8000) {
+export async function probeGatewayStatus(timeoutMs = 12000) {
   const safeBase = assertOfficialUrl(OFFICIAL_LINKS.gatewayTestnet);
   const healthUrl = assertOfficialUrl(`${OFFICIAL_LINKS.gatewayTestnet}/health`);
   const modelsUrl = assertOfficialUrl(`${OFFICIAL_LINKS.gatewayTestnet}/v1/models`);
@@ -406,4 +414,144 @@ export async function fetchFullTelemetry() {
     probeGatewayStatus(),
   ]);
   return { testnet, devnet, faucet, gateway, checkedAt: new Date().toISOString() };
+}
+
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const BLAKE2B_IV = [
+  0x6a09e667f3bcc908n, 0xbb67ae8584caa73bn, 0x3c6ef372fe94f82bn, 0xa54ff53a5f1d36f1n,
+  0x510e527fade682d1n, 0x9b05688c2b3e6c1fn, 0x1f83d9abfb41bd6bn, 0x5be0cd19137e2179n,
+];
+const BLAKE2B_SIGMA = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+  [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+  [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+  [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+  [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+  [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+  [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+  [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+  [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+];
+const MASK64 = (1n << 64n) - 1n;
+// twox128("System") + twox128("Account")
+const SYSTEM_ACCOUNT_PREFIX = '26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9';
+
+export function ss58ToPublicKey(address) {
+  const s = String(address || '').trim();
+  if (!s) throw new Error('Empty SS58 address');
+  let n = 0n;
+  for (const ch of s) {
+    const idx = BASE58_ALPHABET.indexOf(ch);
+    if (idx < 0) throw new Error(`Invalid Base58 character in SS58 address: ${ch}`);
+    n = n * 58n + BigInt(idx);
+  }
+  const bytes = [];
+  while (n > 0n) {
+    bytes.push(Number(n & 0xffn));
+    n >>= 8n;
+  }
+  for (const ch of s) {
+    if (ch === '1') bytes.push(0);
+    else break;
+  }
+  const raw = Uint8Array.from(bytes.reverse());
+  const prefixLen = (raw[0] & 0x40) !== 0 ? 2 : 1;
+  if (raw.length < prefixLen + 32 + 2) {
+    throw new Error(`Invalid SS58 decoded length: ${raw.length}`);
+  }
+  return raw.slice(prefixLen, prefixLen + 32);
+}
+
+export function blake2b128(input) {
+  const bytes = input instanceof Uint8Array ? input : Uint8Array.from(input);
+  if (bytes.length > 128) throw new Error('blake2b128 helper supports single-block inputs <= 128 bytes');
+  const h = BLAKE2B_IV.slice();
+  h[0] ^= 0x01010010n; // outlen=16, fanout=1, depth=1
+  const block = new Uint8Array(128);
+  block.set(bytes);
+  const dv = new DataView(block.buffer);
+  const m = new Array(16);
+  for (let i = 0; i < 16; i += 1) m[i] = dv.getBigUint64(i * 8, true);
+  const v = [...h, ...BLAKE2B_IV];
+  v[12] ^= BigInt(bytes.length);
+  v[14] ^= MASK64;
+  const rotr = (x, bits) => ((x >> BigInt(bits)) | (x << BigInt(64 - bits))) & MASK64;
+  const G = (a, b, c, d, x, y) => {
+    v[a] = (v[a] + v[b] + x) & MASK64;
+    v[d] = rotr(v[d] ^ v[a], 32);
+    v[c] = (v[c] + v[d]) & MASK64;
+    v[b] = rotr(v[b] ^ v[c], 24);
+    v[a] = (v[a] + v[b] + y) & MASK64;
+    v[d] = rotr(v[d] ^ v[a], 16);
+    v[c] = (v[c] + v[d]) & MASK64;
+    v[b] = rotr(v[b] ^ v[c], 63);
+  };
+  for (let r = 0; r < 12; r += 1) {
+    const s = BLAKE2B_SIGMA[r % 10];
+    G(0, 4, 8, 12, m[s[0]], m[s[1]]);
+    G(1, 5, 9, 13, m[s[2]], m[s[3]]);
+    G(2, 6, 10, 14, m[s[4]], m[s[5]]);
+    G(3, 7, 11, 15, m[s[6]], m[s[7]]);
+    G(0, 5, 10, 15, m[s[8]], m[s[9]]);
+    G(1, 6, 11, 12, m[s[10]], m[s[11]]);
+    G(2, 7, 8, 13, m[s[12]], m[s[13]]);
+    G(3, 4, 9, 14, m[s[14]], m[s[15]]);
+  }
+  const out = new Uint8Array(16);
+  const odv = new DataView(out.buffer);
+  odv.setBigUint64(0, h[0] ^ v[0] ^ v[8], true);
+  odv.setBigUint64(8, h[1] ^ v[1] ^ v[9], true);
+  return out;
+}
+
+export function buildSystemAccountStorageKey(address) {
+  const pub = ss58ToPublicKey(address);
+  const hash16 = blake2b128(pub);
+  return `0x${SYSTEM_ACCOUNT_PREFIX}${Buffer.from(hash16).toString('hex')}${Buffer.from(pub).toString('hex')}`;
+}
+
+export function decodeSystemAccountStorage(hexValue) {
+  if (!hexValue || typeof hexValue !== 'string' || !hexValue.startsWith('0x')) {
+    return { nonce: 0, freePlanck: '0', reservedPlanck: '0', freeFlop: 0, reservedFlop: 0 };
+  }
+  const buf = Buffer.from(hexValue.slice(2), 'hex');
+  if (buf.length < 48) {
+    return { nonce: 0, freePlanck: '0', reservedPlanck: '0', freeFlop: 0, reservedFlop: 0 };
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const nonce = dv.getUint32(0, true);
+  const readU128 = (off) => dv.getBigUint64(off, true) + (dv.getBigUint64(off + 8, true) << 64n);
+  const free = readU128(16);
+  const reserved = readU128(32);
+  return {
+    nonce,
+    freePlanck: free.toString(),
+    reservedPlanck: reserved.toString(),
+    freeFlop: Number(free) / 1e18,
+    reservedFlop: Number(reserved) / 1e18,
+  };
+}
+
+export async function fetchAccountBalance(address, networkKey = 'testnet', timeoutMs = 8000) {
+  const net = NETWORKS[networkKey];
+  if (!net) throw new Error(`Unknown network: ${networkKey}`);
+  try {
+    const key = buildSystemAccountStorageKey(address);
+    const rawHex = await jsonRpcCall(net.rpcHttp, 'state_getStorage', [key], timeoutMs);
+    const decoded = decodeSystemAccountStorage(rawHex);
+    return { ok: true, network: networkKey, address, ...decoded };
+  } catch (err) {
+    return {
+      ok: false,
+      network: networkKey,
+      address,
+      nonce: null,
+      freePlanck: null,
+      reservedPlanck: null,
+      freeFlop: null,
+      reservedFlop: null,
+      error: err?.message || String(err),
+    };
+  }
 }

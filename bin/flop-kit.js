@@ -18,6 +18,7 @@ import { runStatus } from '../src/modules/status.js';
 import { runValidatorModule } from '../src/modules/validator.js';
 import { runVerifyModule } from '../src/modules/verify.js';
 import { runWatch } from '../src/modules/watch.js';
+import { runWatcher } from '../src/modules/watcher.js';
 import { renderStaticPreview, runInteractiveTui } from '../src/tui.js';
 
 export function parseArgs(argv) {
@@ -33,6 +34,8 @@ export function parseArgs(argv) {
     create: false,
     force: false,
     autoSpend: false,
+    autoUpgradeCli: false,
+    autoPullRepo: false,
     interval: 15,
     port: 4141,
     role: null,
@@ -40,8 +43,11 @@ export function parseArgs(argv) {
     keystore: null,
     passwordEnv: null,
     nonce: null,
+    envFile: null,
+    repoDir: null,
     spendMaxFlop: 0.01,
     spendIntervalHours: 6,
+    minBalanceFlop: 0.25,
   };
   const positional = [];
 
@@ -56,6 +62,8 @@ export function parseArgs(argv) {
     else if (a === '--create') flags.create = true;
     else if (a === '--force') flags.force = true;
     else if (a === '--auto-spend') flags.autoSpend = true;
+    else if (a === '--auto-upgrade-cli') flags.autoUpgradeCli = true;
+    else if (a === '--auto-pull-repo') flags.autoPullRepo = true;
     else if (a === '--lang' || a === '-l') flags.lang = args[++i];
     else if (a.startsWith('--lang=')) flags.lang = a.split('=')[1];
     else if (a === '--interval') flags.interval = Number(args[++i]) || 15;
@@ -65,8 +73,14 @@ export function parseArgs(argv) {
     else if (a === '--keystore') flags.keystore = args[++i];
     else if (a === '--password-env') flags.passwordEnv = args[++i];
     else if (a === '--nonce') flags.nonce = args[++i];
+    else if (a === '--env-file') flags.envFile = args[++i];
+    else if (a === '--repo-dir') flags.repoDir = args[++i];
     else if (a === '--spend-max-flop') flags.spendMaxFlop = Number(args[++i]) || 0.01;
     else if (a === '--spend-interval-hours') flags.spendIntervalHours = Number(args[++i]) || 6;
+    else if (a === '--min-balance-flop') {
+      const v = Number(args[++i]);
+      if (Number.isFinite(v) && v >= 0) flags.minBalanceFlop = v;
+    }
     else positional.push(a);
   }
 
@@ -92,7 +106,8 @@ function printHelp(lang) {
     `  ${c.cyan('claim')}         ${isTr ? 'İmzalı Testnet 10 $FLOP Agent faucet talebi (--check | --keystore)' : 'Signed Testnet 10 $FLOP Agent faucet claim (--check | --keystore)'}`,
     `  ${c.cyan('did')}           ${isTr ? 'Şifreli Ed25519 did:key kimliği oluştur / incele (--create | --json)' : 'Create / inspect encrypted Ed25519 did:key identity (--create | --json)'}`,
     `  ${c.cyan('watch')}         ${isTr ? 'Aktivasyon takipçisi (runtime yükseltme & faucet alarmı)' : 'Activation sniper (watch runtime upgrade & faucet switch)'}`,
-    `  ${c.cyan('autopilot')}     ${isTr ? '7/24 VPS servisi: günlük 10 $FLOP claim + açık olunca 0.01 $FLOP auto-spend' : '24/7 VPS daemon: daily 10 $FLOP claim + bounded 0.01 $FLOP auto-spend'}`,
+    `  ${c.cyan('autopilot')}     ${isTr ? '7/24 VPS servisi: günlük 10 $FLOP claim + otomatik voucher harcaması' : '24/7 VPS daemon: daily 10 $FLOP claim + continuous voucher auto-spend'}`,
+    `  ${c.cyan('watcher')}       ${isTr ? '7/24 VPS bekçisi: yeni CLI/SDK, runtime & bakiye takibi + oto-güncelleme' : '24/7 VPS watcher: npm CLI/SDK, runtime & balance tracker + auto-upgrade'}`,
     `  ${c.cyan('doctor')}        ${isTr ? 'Sistem, Node, Docker, GPU ve rol uygunluk analizi' : 'System, Node, Docker, GPU & role eligibility audit'}`,
     `  ${c.cyan('agent')}         ${isTr ? '$0 Agent merkezi (resmi session run, keystore, Hermes)' : '$0 Agent hub (official session run, keystore, Hermes)'}`,
     `  ${c.cyan('validator')}     ${isTr ? 'Validator hazırlık & GitHub gözlem kanıtı şablonu' : 'Validator prep & GitHub observation receipt generator'}`,
@@ -108,6 +123,10 @@ function printHelp(lang) {
     '  --auto-spend              Arm bounded Testnet inference auto-spend when public lane opens',
     '  --spend-max-flop <N>      Max $FLOP per autopilot inference tx (default: 0.01)',
     '  --spend-interval-hours <N> Min hours between autopilot spend txs (default: 6)',
+    '  --min-balance-flop <N>    Minimum free $FLOP gas reserve kept by autopilot (default: 0.25)',
+    '  --auto-upgrade-cli        Allow watcher to smoke-test and upgrade @flop-labs/cli pin',
+    '  --auto-pull-repo          Allow watcher to fast-forward clean git main and verify tests',
+    '  --env-file <path>         EnvironmentFile written by watcher for FLOP_CLI_PACKAGE',
     '  --port <port>             Localhost port for dashboard (default: 4141)',
     '  --version, -v             Print version',
     '  --help, -h                Show this help',
@@ -163,6 +182,17 @@ async function main() {
       autoSpend: flags.autoSpend,
       spendMaxFlop: flags.spendMaxFlop,
       spendIntervalHours: flags.spendIntervalHours,
+      minBalanceFlop: flags.minBalanceFlop,
+    });
+  } else if (command === 'watcher') {
+    await runWatcher(lang, {
+      interval: flags.interval === 15 ? 900 : flags.interval,
+      once: flags.once,
+      keystore: flags.keystore,
+      envFile: flags.envFile,
+      autoUpgradeCli: flags.autoUpgradeCli,
+      autoPullRepo: flags.autoPullRepo,
+      repoDir: flags.repoDir,
     });
   } else if (command === 'doctor') {
     runDoctor(lang, { json: flags.json });

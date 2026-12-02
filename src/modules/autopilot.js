@@ -20,6 +20,7 @@ import { c, drawBox, formatNum } from '../ansi.js';
 import { NETWORKS, OFFICIAL_CLI, OFFICIAL_LINKS } from '../constants.js';
 import {
   assertOfficialUrl,
+  fetchAccountBalance,
   fetchNetworkSnapshot,
   probeFaucetIdentity,
   probeGatewayStatus,
@@ -162,6 +163,43 @@ export function effectiveSpendCapFlop(configuredMaxFlop, spendState) {
   return maxFlop;
 }
 
+const OFFICIAL_CLI_PKG_RE = /^@flop-labs\/cli@[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
+
+export function resolveActiveCliPackage(env = process.env) {
+  const override = String(env?.FLOP_CLI_PACKAGE || '').trim();
+  if (override && OFFICIAL_CLI_PKG_RE.test(override)) {
+    return override;
+  }
+  return OFFICIAL_CLI.cliPackage;
+}
+
+export function resolveBalanceAdjustedSpendCap({
+  targetCapFlop,
+  freeFlop,
+  minBalanceFlop = 0.25,
+  estimatedGasFlop = 0.055,
+}) {
+  const target = Number(targetCapFlop) > 0 ? Number(targetCapFlop) : 0.01;
+  const reserve = Number.isFinite(Number(minBalanceFlop)) && Number(minBalanceFlop) >= 0 ? Number(minBalanceFlop) : 0.25;
+  if (freeFlop === null || freeFlop === undefined || !Number.isFinite(Number(freeFlop))) {
+    return { allow: true, capFlop: target, reason: 'balance_unknown_proceed' };
+  }
+  const available = Number(freeFlop) - reserve - estimatedGasFlop;
+  if (available < 0.01) {
+    return {
+      allow: false,
+      capFlop: 0,
+      reason: `low_balance_reserve (free=${Number(freeFlop).toFixed(4)} FLOP, reserve=${reserve.toFixed(2)} FLOP)`,
+    };
+  }
+  const adjusted = Number(Math.min(target, available).toFixed(4));
+  return {
+    allow: true,
+    capFlop: Math.max(0.01, adjusted),
+    reason: adjusted < target ? 'scaled_to_reserve' : 'ok',
+  };
+}
+
 export function shouldAttemptAutoSpend({
   enabled,
   spendState,
@@ -170,7 +208,7 @@ export function shouldAttemptAutoSpend({
 }) {
   if (!enabled) return { attempt: false, reason: 'auto_spend_disabled' };
   const hours = Number(spendIntervalHours);
-  const clampedHours = Number.isFinite(hours) && hours > 0 ? Math.max(0.15, hours) : 6;
+  const clampedHours = Number.isFinite(hours) && hours > 0 ? Math.max(0.05, hours) : 6;
   const intervalMs = clampedHours * 3600 * 1000;
   if (spendState?.lastSpendAt) {
     const lastMs = Date.parse(spendState.lastSpendAt);
@@ -218,7 +256,7 @@ export async function probeFaucetHealth(timeoutMs = 10000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     const text = await res.text();
@@ -262,7 +300,7 @@ export async function probeGatewayWalletEnrollment(address, timeoutMs = 8000, ba
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -286,7 +324,7 @@ export async function probeTestnetBroker(address, timeoutMs = 5000) {
   try {
     const res = await fetch(healthUrl, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
       redirect: 'error',
       signal: controller.signal,
     });
@@ -328,7 +366,7 @@ export function parseAccountVouchers(json) {
   };
 }
 
-export async function probeAccountVouchers(address, timeoutMs = 8000) {
+export async function probeAccountVouchers(address, timeoutMs = 12000) {
   if (!address) return { ok: false, finalizedBlock: null, agentUnits: '0', streamCount: 0 };
   const url = assertOfficialUrl(
     `https://testnet.flopscan.io/api/accounts/${encodeURIComponent(address)}/vouchers?limit=5`
@@ -338,7 +376,7 @@ export async function probeAccountVouchers(address, timeoutMs = 8000) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, statusCode: res.status, finalizedBlock: null, agentUnits: '0', streamCount: 0 };
@@ -353,14 +391,21 @@ export async function probeAccountVouchers(address, timeoutMs = 8000) {
 
 export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.now() } = {}) {
   const list = Array.isArray(json?.data) ? json.data : [];
-  const valid = list.filter(
+  const wellFormed = list.filter(
     (r) =>
       typeof r?.miner === 'string' &&
       r.miner.length >= 20 &&
       typeof r?.model === 'string' &&
-      r.model.length > 0 &&
-      (!Number.isFinite(r.expiresAt) || r.expiresAt > nowMs + 60_000)
+      r.model.length > 0
   );
+  // miner-relay uses a short ~60-75s rolling cache TTL; allow anything with >2s remaining
+  const fresh = wellFormed.filter(
+    (r) => !Number.isFinite(r.expiresAt) || r.expiresAt > nowMs + 2_000
+  );
+  // If clock skew filtered everything, fall back to wellFormed when no item has an explicit past timestamp older than 5m
+  const valid = fresh.length
+    ? fresh
+    : wellFormed.filter((r) => !Number.isFinite(r.expiresAt) || r.expiresAt > nowMs - 5_000);
   if (!valid.length) return [];
   const offset = Math.abs(Number(totalCount) || 0) % valid.length;
   return [...valid.slice(offset), ...valid.slice(0, offset)].map((r) => ({
@@ -375,14 +420,14 @@ export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.n
   }));
 }
 
-export async function probeChatMinerRelay({ totalCount = 0, timeoutMs = 8000 } = {}) {
+export async function probeChatMinerRelay({ totalCount = 0, timeoutMs = 15000 } = {}) {
   const url = assertOfficialUrl('https://chat.flop.network/api/miner-relay');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, statusCode: res.status, routeCount: 0, miner: null };
@@ -390,11 +435,11 @@ export async function probeChatMinerRelay({ totalCount = 0, timeoutMs = 8000 } =
     const ordered = selectChatMinerRelayRoute(json, { totalCount });
     const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
     // Liveness pre-check: confirm the miner answers POST /session/info-proof with matching Testnet genesis before opening a channel
-    for (const candidate of ordered.slice(0, 4)) {
+    for (const candidate of ordered.slice(0, 8)) {
       try {
         const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.8.0' },
+          headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.9.0' },
           body: JSON.stringify({ challenge: '0'.repeat(64) }),
           signal: AbortSignal.timeout(5000),
         });
@@ -458,7 +503,7 @@ export async function probeMailboxOffers(timeoutMs = 8000, gwModels = []) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, statusCode: res.status, offerCount: 0, miner: null };
@@ -484,7 +529,7 @@ export async function findDirectOfferMiner(timeoutMs = 8000) {
     try {
       const res = await fetch(url, {
         method: 'GET',
-        headers: { 'User-Agent': 'flop-kit/1.8.0', Accept: 'application/json' },
+        headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
         signal: controller.signal,
       });
       if (!res.ok) continue;
@@ -534,7 +579,7 @@ async function executeGatewayEnrollAndInference({
       const cached = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
       if (cached?.key && cached?.gateway === gatewayBase) {
         const me = await fetch(assertOfficialUrl(`${gatewayBase}/v1/keys/me`), {
-          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.8.0' },
+          headers: { Authorization: `Bearer ${cached.key}`, 'User-Agent': 'flop-kit/1.9.0' },
           signal: AbortSignal.timeout(8000),
         });
         if (me.ok) {
@@ -553,7 +598,7 @@ async function executeGatewayEnrollAndInference({
     const signed = await signWithKeystore(keystorePath, password, challengeMessage);
     const enrollRes = await fetch(assertOfficialUrl(`${gatewayBase}/v1/enroll/wallet`), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.8.0' },
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.9.0' },
       body: JSON.stringify({ address, message: challengeMessage, signature: signed.signature }),
       redirect: 'error',
       signal: AbortSignal.timeout(60000),
@@ -578,7 +623,7 @@ async function executeGatewayEnrollAndInference({
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${bearerKey}`,
-      'User-Agent': 'flop-kit/1.8.0',
+      'User-Agent': 'flop-kit/1.9.0',
     },
     body: JSON.stringify({
       model: targetModel,
@@ -673,6 +718,7 @@ async function executeDirectSessionSpend({
   const parsedEndpoint = new URL(assertOfficialUrl(endpoint));
   const needsLoopbackRelay = parsedEndpoint.pathname && parsedEndpoint.pathname !== '/';
   const relay = needsLoopbackRelay ? await startLoopbackSessionRelay(endpoint) : null;
+  const activeCliPackage = resolveActiveCliPackage();
 
   try {
     const effectiveEndpoint = relay ? relay.url : endpoint;
@@ -680,12 +726,12 @@ async function executeDirectSessionSpend({
     const cliArgs = [
       '--yes',
       '--package',
-      OFFICIAL_CLI.cliPackage,
+      activeCliPackage,
       'flop',
       '--network',
       'testnet',
       '--rpc-timeout',
-      '25000',
+      '45000',
       '--keystore',
       keystorePath,
       '--password-env',
@@ -754,6 +800,7 @@ async function executeDirectSessionSpend({
 
     return {
       lane: 'direct_session_run',
+      cliPackage: activeCliPackage,
       miner,
       endpoint,
       model,
@@ -783,6 +830,11 @@ export async function runAutopilot(lang = 'en', options = {}) {
   const autoSpend = Boolean(options.autoSpend);
   const spendMaxFlop = Number(options.spendMaxFlop) > 0 ? Number(options.spendMaxFlop) : 0.01;
   const spendIntervalHours = Number(options.spendIntervalHours) > 0 ? Number(options.spendIntervalHours) : 6;
+  const minBalanceFlop =
+    Number.isFinite(Number(options.minBalanceFlop)) && Number(options.minBalanceFlop) >= 0
+      ? Number(options.minBalanceFlop)
+      : 0.25;
+  const activeCliPackage = resolveActiveCliPackage();
 
   const hasKeystore = fs.existsSync(keystorePath);
   const walletReady = hasKeystore && Boolean(password);
@@ -802,8 +854,9 @@ export async function runAutopilot(lang = 'en', options = {}) {
         `Poll Interval:    ${c.cyan(`${intervalSec}s`)} (${(intervalSec / 60).toFixed(1)} min)  |  Mode: ${once ? 'single pass (--once)' : '24/7 daemon'}`,
         `Keystore:         ${hasKeystore ? c.green(keystorePath) : c.yellow(`not found (${keystorePath})`)}`,
         `Address:          ${keystoreAddress ? c.white(keystoreAddress) : c.gray('monitor-only (no keystore)')}`,
+        `Official CLI:     ${c.cyan(activeCliPackage)}`,
         `Daily Auto-Claim: ${walletReady ? c.brightGreen('ENABLED (10 $FLOP / 24h when ready)') : c.yellow(`MONITOR-ONLY (set ${passwordEnvName} + keystore)`)}`,
-        `Auto-Spend:       ${autoSpend && walletReady ? c.brightCyan(`ARMED (max ${spendMaxFlop} FLOP · 1 tx / ${spendIntervalHours}h when public lane opens)`) : c.gray('disabled (pass --auto-spend to arm)')}`,
+        `Auto-Spend:       ${autoSpend && walletReady ? c.brightCyan(`ARMED (max ${spendMaxFlop} FLOP · 1 tx / ${spendIntervalHours}h · reserve ${minBalanceFlop} FLOP)`) : c.gray('disabled (pass --auto-spend to arm)')}`,
       ],
       { borderColor: c.cyan }
     )
@@ -823,12 +876,13 @@ export async function runAutopilot(lang = 'en', options = {}) {
   try {
     while (!stopped) {
       cycle += 1;
-      const [tn, health, faucet, gw, vouchers] = await Promise.all([
+      const [tn, health, faucet, gw, vouchers, balance] = await Promise.all([
         fetchNetworkSnapshot('testnet'),
         probeFaucetHealth(),
         probeFaucetIdentity(),
         probeGatewayStatus(),
         keystoreAddress ? probeAccountVouchers(keystoreAddress) : Promise.resolve(null),
+        keystoreAddress ? fetchAccountBalance(keystoreAddress, 'testnet') : Promise.resolve(null),
       ]);
 
       const tnSummary = tn.ok
@@ -837,13 +891,17 @@ export async function runAutopilot(lang = 'en', options = {}) {
 
       const gwSummary = `ok=${gw.ok} models=${gw.modelCount} miners=${gw.uniqueMinerCount}`;
 
+      const balSummary = balance?.ok
+        ? ` | BAL(free=${balance.freeFlop.toFixed(4)} nonce=${balance.nonce})`
+        : '';
+
       const voucherSummary = vouchers?.ok
         ? ` | VOUCHERS(agent=${(Number(BigInt(vouchers.agentUnits || '0')) / 1e18).toFixed(4)} fin=#${formatNum(vouchers.finalizedBlock)})`
         : '';
 
       const faucetSummary = `health=${health.statusCode}/${health.status} ready=${health.ready} indexer=${health.indexerOk === false ? health.indexerReason || 'down' : health.indexerOk} queue=${faucet.pendingGrants ?? '?'} dailyLeft=${faucet.dailyRemainingFlop ?? '?'}`;
 
-      console.log(`[${ts()}] [CYCLE #${cycle}] TESTNET(${tnSummary}) | GW(${gwSummary})${voucherSummary} | FAUCET(${faucetSummary})`);
+      console.log(`[${ts()}] [CYCLE #${cycle}] TESTNET(${tnSummary}) | GW(${gwSummary})${balSummary}${voucherSummary} | FAUCET(${faucetSummary})`);
 
       // Alert loudly on runtime upgrade (possible scored activation block!)
       if (tn.ok && tn.specVersion !== null) {
@@ -855,7 +913,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         baselineSpec = tn.specVersion;
       }
 
-      // 1) Auto-Spend lane check (0.01 FLOP bounded inference once public Testnet spending opens)
+      // 1) Auto-Spend lane check (bounded continuous Testnet inference to mint Agent Vouchers)
       if (autoSpend && walletReady && keystoreAddress && tn.ok && tn.genesisVerified) {
         const spendState = loadSpendState(keystoreAddress);
         const spendGate = shouldAttemptAutoSpend({
@@ -863,15 +921,24 @@ export async function runAutopilot(lang = 'en', options = {}) {
           spendState,
           spendIntervalHours,
         });
+        const rawCapFlop = effectiveSpendCapFlop(spendMaxFlop, spendState);
+        const capCheck = resolveBalanceAdjustedSpendCap({
+          targetCapFlop: rawCapFlop,
+          freeFlop: balance?.ok ? balance.freeFlop : null,
+          minBalanceFlop,
+        });
 
         if (!spendGate.attempt) {
           console.log(`[${ts()}] [SPEND-SKIP] ${spendGate.reason}`);
+        } else if (!capCheck.allow) {
+          console.log(`[${ts()}] [SPEND-SKIP] ${capCheck.reason}`);
         } else {
           if (faucet.inferenceSpendUrl) {
             console.log(`[${ts()}] [ALERT] Faucet published inferenceSpendUrl: ${faucet.inferenceSpendUrl}`);
           }
+          const rotationIdx = (spendState?.totalCount || 0) + (spendState?.consecutiveErrors || 0);
           const [relayProbe, mailboxProbe, brokerProbe, enrollProbe, fallbackMiner] = await Promise.all([
-            probeChatMinerRelay({ totalCount: spendState?.totalCount || 0 }),
+            probeChatMinerRelay({ totalCount: rotationIdx }),
             probeMailboxOffers(8000, gw?.models || []),
             probeTestnetBroker(keystoreAddress),
             probeGatewayWalletEnrollment(keystoreAddress),
@@ -902,7 +969,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
               ? enrollProbe
               : null;
 
-          const txCapFlop = effectiveSpendCapFlop(spendMaxFlop, spendState);
+          const txCapFlop = capCheck.capFlop;
           const prompt = pickAgentPrompt(spendState?.totalCount || 0);
 
           if (activeEnroll) {
@@ -925,6 +992,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 maxFlop: txCapFlop,
                 lastSpendAt: new Date().toISOString(),
                 totalCount: (spendState?.totalCount || 0) + 1,
+                consecutiveErrors: 0,
+                lastError: null,
               });
               // Clear rollover spend block if present so daily claim unlocks
               const savedClaim = loadSavedClaimState(keystoreAddress);
@@ -935,12 +1004,20 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 `[${ts()}] [SPEND-SUCCESS] lane=testnet_gateway host=${activeEnroll.baseUrl} model=${spent.model} miner=${spent.miner || 'gateway'} txCount=${(spendState?.totalCount || 0) + 1} reply=${JSON.stringify(spent.replyPreview)}`
               );
             } catch (err) {
-              console.log(`[${ts()}] [SPEND-ERR] gateway: ${err?.message || err}`);
+              const msg = err?.message || String(err);
+              saveSpendState(keystoreAddress, {
+                ...(spendState || {}),
+                address: keystoreAddress,
+                consecutiveErrors: (spendState?.consecutiveErrors || 0) + 1,
+                lastError: msg.slice(0, 240),
+                lastErrorAt: new Date().toISOString(),
+              });
+              console.log(`[${ts()}] [SPEND-ERR] gateway: ${msg}`);
             }
           } else if (directMiner) {
             const targetModel = directMiner.model || gw?.models?.[0]?.id || 'qwen/qwen3-8b';
             console.log(
-              `[${ts()}] [ALERT] Public direct-offer miner found (${directMiner.address} @ ${directMiner.endpoint})! Running ${txCapFlop} FLOP session...`
+              `[${ts()}] [ALERT] Public direct-offer miner found (${directMiner.address} @ ${directMiner.endpoint})! Running ${txCapFlop} FLOP session via ${activeCliPackage}...`
             );
             try {
               const spent = await executeDirectSessionSpend({
@@ -959,16 +1036,27 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 address: keystoreAddress,
                 lastSpendAt: new Date().toISOString(),
                 totalCount: (spendState?.totalCount || 0) + 1,
+                consecutiveErrors: 0,
+                lastError: null,
               });
               const savedClaim = loadSavedClaimState(keystoreAddress);
               if (savedClaim && (savedClaim.status === 'agent_spend_missing' || savedClaim.status === 'rollover_spend_required')) {
                 saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
               }
               console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=direct_session_run miner=${directMiner.address} maxFlop=${txCapFlop} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
+                `[${ts()}] [SPEND-SUCCESS] lane=direct_session_run cli=${spent.cliPackage} miner=${directMiner.address} maxFlop=${txCapFlop} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
               );
             } catch (err) {
-              console.log(`[${ts()}] [SPEND-ERR] direct_session: ${err?.message || err}`);
+              const msg = err?.message || String(err);
+              saveSpendState(keystoreAddress, {
+                ...(spendState || {}),
+                address: keystoreAddress,
+                consecutiveErrors: (spendState?.consecutiveErrors || 0) + 1,
+                lastError: msg.slice(0, 240),
+                lastErrorAt: new Date().toISOString(),
+                lastErrorCliPackage: activeCliPackage,
+              });
+              console.log(`[${ts()}] [SPEND-ERR] direct_session: ${msg}`);
             }
           } else {
             console.log(
@@ -978,7 +1066,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         }
       }
 
-      // 2) Automated daily 10 FLOP Testnet faucet claim
+      // 2) Automated daily 10 FLOP Testnet faucet claim (with brief backoff retries on 503 faucet_busy)
       if (walletReady && keystoreAddress) {
         const savedState = loadSavedClaimState(keystoreAddress);
         const decision = shouldAttemptAutoClaim({ health, faucet, savedState });
@@ -986,22 +1074,32 @@ export async function runAutopilot(lang = 'en', options = {}) {
         if (!decision.attempt) {
           console.log(`[${ts()}] [CLAIM-SKIP] ${decision.reason}`);
         } else {
-          console.log(
-            `[${ts()}] [CLAIM-TRY] Faucet is READY — submitting signed 10 $FLOP claim for ${keystoreAddress}...`
-          );
-          try {
-            const res = await submitSignedTestnetClaim({ keystorePath, password });
-            if (res.ok) {
+          const maxAttempts = 3;
+          for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+            console.log(
+              `[${ts()}] [CLAIM-TRY] Faucet is READY (attempt ${attempt}/${maxAttempts}) — submitting signed 10 $FLOP claim for ${keystoreAddress}...`
+            );
+            try {
+              const res = await submitSignedTestnetClaim({ keystorePath, password });
+              if (res.ok) {
+                console.log(
+                  `[${ts()}] [CLAIM-SUCCESS] 10 test $FLOP submitted! address=${res.address} nonce=${res.nonce} txHash=${res.response?.txHash || 'pending'}`
+                );
+                break;
+              }
+              const reason = res.response?.reason || 'error';
               console.log(
-                `[${ts()}] [CLAIM-SUCCESS] 10 test $FLOP submitted! address=${res.address} nonce=${res.nonce} txHash=${res.response?.txHash || 'pending'}`
+                `[${ts()}] [CLAIM-WAIT] http=${res.httpStatus} reason=${reason} nonce=${res.nonce} msg=${res.response?.error || 'see response'}`
               );
-            } else {
-              console.log(
-                `[${ts()}] [CLAIM-WAIT] http=${res.httpStatus} reason=${res.response?.reason || 'error'} nonce=${res.nonce} msg=${res.response?.error || 'see response'}`
-              );
+              if (res.httpStatus === 503 && reason === 'faucet_busy' && attempt < maxAttempts && !stopped) {
+                await new Promise((r) => setTimeout(r, 6000));
+                continue;
+              }
+              break;
+            } catch (err) {
+              console.log(`[${ts()}] [CLAIM-ERR] ${err?.message || err}`);
+              break;
             }
-          } catch (err) {
-            console.log(`[${ts()}] [CLAIM-ERR] ${err?.message || err}`);
           }
         }
       }
