@@ -1,0 +1,61 @@
+# Changelog
+
+All notable changes to `flop-kit` are documented in this file.
+
+## [1.9.1] - 2026-12-03
+
+### Fixed
+- Added `shouldProbeFaucet()` polite faucet polling gate (`20m` minimum poll spacing + `35m` backoff after `HTTP 429`) so high-frequency inference spend loops never trigger `faucet.flop.network` IP rate limits.
+- Removed redundant faucet HTTP polls from `flop-kit watcher` so `autopilot` exclusively owns polite faucet polling.
+- Kept a single clean signed faucet claim attempt per due timer tick.
+
+## [1.9.0] - 2026-12-03
+
+### Added
+- **24/7 Autonomous VPS Watcher (`flop-kit watcher`):** Zero-dependency `systemd.timer` watchdog monitoring official npm (`@flop-labs/cli`, `@flop-labs/sdk`) and PyPI (`flop-sdk`) releases, Testnet runtime `specVersion`, live `miner-relay` routes, on-chain `$FLOP` balance, and finalized Agent Vouchers.
+- **Self-Healing CLI Auto-Upgrade & Rollback (`--auto-upgrade-cli`):** Smoke-tests newer official `@flop-labs/cli` versions, warms the npx cache, writes `FLOP_CLI_PACKAGE` to an environment file consumed by `autopilot`, and rolls back automatically if 3 consecutive spend errors occur.
+- **Clean Git Fast-Forward Auto-Update (`--auto-pull-repo`):** Fast-forwards a clean `main` checkout, runs `node --test`, and rolls back automatically on test failure.
+- **Zero-Dependency Substrate Balance Reader (`fetchAccountBalance`):** Pure-JS Base58 + RFC 7693 BLAKE2b-128 `System.Account` storage key & decoder over HTTPS JSON-RPC (~150 ms, zero WebSocket timeouts).
+- **Gas Reserve Guard (`--min-balance-flop`):** Automatically scales down final inference spends and pauses cleanly at the gas reserve floor so wallets are never stranded at `0 $FLOP`.
+
+### Fixed
+- Fixed `selectChatMinerRelayRoute()` TTL filter (`> 2s` instead of `> 60s`) to match `chat.flop.network/api/miner-relay`'s ~60–75s rolling cache window.
+- Expanded `probeChatMinerRelay()` liveness pre-checks to up to 8 live routes with error-aware miner rotation and `45s` `--rpc-timeout`.
+- Retried `chain_getBlockHash(0)` once on partial batch RPC responses to avoid false `genesis=MISMATCH` alerts.
+
+## [1.8.0] - 2026-12-02
+
+### Added
+- Live `chat.flop.network/api/miner-relay` route discovery with `POST /session/info-proof` + Testnet genesis liveness pre-check.
+- Built-in ephemeral `127.0.0.1` loopback `/session/*` forwarder inside `executeDirectSessionSpend()` resolving `@flop-labs/sdk`'s `/session/open` path-signing mismatch on hosted miner-session relays.
+- Updated official CLI pin to `@flop-labs/cli@0.10.8` and upgraded direct session execution to non-blocking `spawn` with an 8-minute cooperative settlement timeout.
+
+## [1.7.1] - 2026-12-01
+
+### Fixed
+- Updated `mailbox.testnet.flop.network/api/session-offers` parser to support live `venue` and `modelHash` resolution.
+
+## [1.7.0] - 2026-12-01
+
+### Added
+- Added `mailbox.testnet.flop.network/api/session-offers` public offer monitoring, live finalized Agent Voucher telemetry (`testnet.flopscan.io`), and `@flop-labs/sdk@0.14.1` pin.
+
+## [1.6.1] - 2026-11-30
+
+### Added
+- Added 2-stage canary-to-cap spend ramp (`0.01 FLOP` tx #1 → configured target cap), sub-hour spend intervals, and 16 rotating technical inference prompts.
+
+## [1.6.0] - 2026-11-30
+
+### Added
+- Updated metadata for the live `v1014042` Testnet Retained Voucher Campaign (Block `#448,897`), Testnet broker watch, and `inferenceSpendUrl` / `refillFlop` faucet parsing.
+
+## [1.5.1] - 2026-11-29
+
+### Fixed
+- Updated `isAgentFaucetReady()` so Miner Sponsor `HTTP 503` degradation does not falsely block a healthy Agent Faucet.
+
+## [1.5.0] - 2026-11-28
+
+### Added
+- Bounded `--auto-spend`, `--spend-max-flop`, `--spend-interval-hours`, and `agent_spend_missing` rollover unlock in `autopilot`.
