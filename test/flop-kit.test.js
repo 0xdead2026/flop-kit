@@ -432,6 +432,9 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: 9.0, minBalanceFlop: 0.3 }).capFlop, 0.15);
   assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: 0.42, minBalanceFlop: 0.3 }).capFlop, 0.065);
   assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: 0.32, minBalanceFlop: 0.3 }).allow, false);
+  // Fail-safe: when RPC balance is unavailable and a reserve is configured, refuse spend to protect gas
+  assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: null, minBalanceFlop: 0.2 }).allow, false);
+  assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: null, minBalanceFlop: 0 }).allow, true);
 
   // Active CLI override only accepts official @flop-labs/cli@semver
   assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: '@flop-labs/cli@0.10.9' }), '@flop-labs/cli@0.10.9');
@@ -548,7 +551,7 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.9\.1/);
+  assert.match(ver, /flop-kit v1\.9\.2/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

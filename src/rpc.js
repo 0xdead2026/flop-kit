@@ -31,7 +31,7 @@ export function assertOfficialUrl(rawUrl) {
   return parsed.toString();
 }
 
-export async function jsonRpcCall(rpcUrl, method, params = [], timeoutMs = 8000) {
+export async function jsonRpcCall(rpcUrl, method, params = [], timeoutMs = 15000) {
   const safeUrl = assertOfficialUrl(rpcUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -63,7 +63,7 @@ export async function jsonRpcCall(rpcUrl, method, params = [], timeoutMs = 8000)
   }
 }
 
-export async function jsonRpcBatch(rpcUrl, calls, timeoutMs = 10000) {
+export async function jsonRpcBatch(rpcUrl, calls, timeoutMs = 15000) {
   const safeUrl = assertOfficialUrl(rpcUrl);
   const payload = calls.map((call, idx) => ({
     jsonrpc: '2.0',
@@ -533,7 +533,7 @@ export function decodeSystemAccountStorage(hexValue) {
   };
 }
 
-export async function fetchAccountBalance(address, networkKey = 'testnet', timeoutMs = 8000) {
+export async function fetchAccountBalance(address, networkKey = 'testnet', timeoutMs = 15000) {
   const net = NETWORKS[networkKey];
   if (!net) throw new Error(`Unknown network: ${networkKey}`);
   try {

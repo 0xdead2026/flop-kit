@@ -237,6 +237,10 @@ export function resolveBalanceAdjustedSpendCap({
   const target = Number(targetCapFlop) > 0 ? Number(targetCapFlop) : 0.01;
   const reserve = Number.isFinite(Number(minBalanceFlop)) && Number(minBalanceFlop) >= 0 ? Number(minBalanceFlop) : 0.25;
   if (freeFlop === null || freeFlop === undefined || !Number.isFinite(Number(freeFlop))) {
+    // Fail-safe when a gas reserve is configured so RPC hiccups never drain below reserve
+    if (reserve > 0) {
+      return { allow: false, capFlop: 0, reason: 'balance_rpc_unavailable' };
+    }
     return { allow: true, capFlop: target, reason: 'balance_unknown_proceed' };
   }
   const available = Number(freeFlop) - reserve - estimatedGasFlop;
@@ -932,18 +936,25 @@ export async function runAutopilot(lang = 'en', options = {}) {
     while (!stopped) {
       cycle += 1;
       const initialClaimState = keystoreAddress ? loadSavedClaimState(keystoreAddress) : null;
-      const faucetProbeGate = walletReady && keystoreAddress
-        ? shouldProbeFaucet({ savedState: initialClaimState })
-        : { probe: true, reason: 'monitor_mode' };
-
-      const [tn, health, faucet, gw, vouchers, balance] = await Promise.all([
+      const [tn, gw, vouchers, balance] = await Promise.all([
         fetchNetworkSnapshot('testnet'),
-        faucetProbeGate.probe ? probeFaucetHealth() : Promise.resolve(null),
-        faucetProbeGate.probe ? probeFaucetIdentity() : Promise.resolve(null),
         probeGatewayStatus(),
         keystoreAddress ? probeAccountVouchers(keystoreAddress) : Promise.resolve(null),
         keystoreAddress ? fetchAccountBalance(keystoreAddress, 'testnet') : Promise.resolve(null),
       ]);
+
+      // When waiting at gas reserve, poll faucet every 8m (vs 20m while flush) to capture +10 FLOP faster without hitting 429
+      const needsRefillUrgently = Boolean(balance?.ok && balance.freeFlop < minBalanceFlop + 0.065);
+      const faucetProbeGate = walletReady && keystoreAddress
+        ? shouldProbeFaucet({
+            savedState: initialClaimState,
+            minIntervalMinutes: needsRefillUrgently ? 8 : 20,
+          })
+        : { probe: true, reason: 'monitor_mode' };
+
+      const [health, faucet] = faucetProbeGate.probe
+        ? await Promise.all([probeFaucetHealth(), probeFaucetIdentity()])
+        : [null, null];
 
       if (faucetProbeGate.probe && walletReady && keystoreAddress && health) {
         const currentSaved = loadSavedClaimState(keystoreAddress) || {
