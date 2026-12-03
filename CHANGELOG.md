@@ -2,6 +2,12 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.10.0] - 2026-12-03
+
+### Added
+- **Mailbox → Session Relay Fallback (`probeMailboxRelayFallback`):** When `chat.flop.network/api/miner-relay` returns `HTTP 429` (`miner_directory_rate_limited`) or 0 routes, `autopilot` automatically maps active signed offers from `mailbox.testnet.flop.network/api/session-offers` via `gateway.testnet.flop.network/v1/models` and verifies live `/session/info-proof` + Testnet genesis in batches of 6 — keeping continuous Agent Voucher farming online even during relay directory rate-limits.
+- **RPC-Storm Cached Balance Cushion:** Persists live `lastKnownFreeFlop` into spend state so transient HTTP JSON-RPC slowdowns do not stall spending when the wallet has a fresh (`<3h`) cushion `>= reserve + spend + 0.5 FLOP`, while remaining strictly fail-safe near the gas reserve floor.
+
 ## [1.9.2] - 2026-12-03
 
 ### Fixed

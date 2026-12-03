@@ -233,10 +233,20 @@ export function resolveBalanceAdjustedSpendCap({
   freeFlop,
   minBalanceFlop = 0.25,
   estimatedGasFlop = 0.055,
+  cachedFreeFlop = null,
+  cachedBalanceAt = null,
+  nowMs = Date.now(),
 }) {
   const target = Number(targetCapFlop) > 0 ? Number(targetCapFlop) : 0.01;
   const reserve = Number.isFinite(Number(minBalanceFlop)) && Number(minBalanceFlop) >= 0 ? Number(minBalanceFlop) : 0.25;
   if (freeFlop === null || freeFlop === undefined || !Number.isFinite(Number(freeFlop))) {
+    // Allow spending during transient HTTP RPC congestion ONLY if a recent (<3h) cached balance has a >=0.5 FLOP cushion above reserve+spend
+    const cached = Number(cachedFreeFlop);
+    const cachedMs = Date.parse(cachedBalanceAt || '');
+    const cacheFresh = Number.isFinite(cachedMs) && nowMs - cachedMs < 3 * 3600 * 1000;
+    if (cacheFresh && Number.isFinite(cached) && cached >= reserve + target + estimatedGasFlop + 0.5) {
+      return { allow: true, capFlop: target, reason: 'cached_balance_cushion' };
+    }
     // Fail-safe when a gas reserve is configured so RPC hiccups never drain below reserve
     if (reserve > 0) {
       return { allow: false, capFlop: 0, reason: 'balance_rpc_unavailable' };
@@ -555,6 +565,76 @@ export function selectMailboxDirectOffer(json, gwModels = []) {
   return null;
 }
 
+export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount = 0 } = {}) {
+  const list = Array.isArray(json?.data)
+    ? json.data
+    : Array.isArray(json?.offers)
+      ? json.offers
+      : Array.isArray(json)
+        ? json
+        : [];
+  const modelByHash = new Map();
+  for (const m of gwModels || []) {
+    if (m?.modelHash && m?.id) modelByHash.set(String(m.modelHash).toLowerCase(), m.id);
+  }
+  const seen = new Map();
+  for (const item of list) {
+    const m = item?.offer || item;
+    const facts = item?.onChainFacts;
+    if (facts && (facts.active === false || facts.blacklisted === true)) continue;
+    const address = m?.miner || m?.minerAddress || m?.address || item?.miner || null;
+    if (!address || typeof address !== 'string' || address.length < 20 || seen.has(address)) continue;
+    const mHash = m?.modelHash ? String(m.modelHash).toLowerCase() : null;
+    const model = m?.model || item?.model || (mHash ? modelByHash.get(mHash) : null) || null;
+    if (!model) continue;
+    seen.set(address, {
+      address,
+      model,
+      endpoint: `https://chat.flop.network/api/miner-session/${address}`,
+      indexerUrl: OFFICIAL_LINKS.mailboxTestnet,
+      venueVerified: true,
+      via: 'offer',
+      discoveredVia: 'mailbox_relay_fallback',
+    });
+  }
+  const all = [...seen.values()];
+  if (!all.length) return [];
+  const offset = Math.abs(Number(totalCount) || 0) % all.length;
+  return [...all.slice(offset), ...all.slice(0, offset)];
+}
+
+export async function probeMailboxRelayFallback(mailboxJson, gwModels = [], { totalCount = 0, maxCandidates = 36 } = {}) {
+  const candidates = extractMailboxRelayCandidates(mailboxJson, gwModels, { totalCount }).slice(0, maxCandidates);
+  if (!candidates.length) return null;
+  const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
+  for (let i = 0; i < candidates.length; i += 6) {
+    const batch = candidates.slice(i, i + 6);
+    const hits = await Promise.all(
+      batch.map(async (candidate) => {
+        try {
+          const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.10.0' },
+            body: JSON.stringify({ challenge: '0'.repeat(64) }),
+            signal: AbortSignal.timeout(4500),
+          });
+          if (!proofRes.ok) return null;
+          const proof = await proofRes.json().catch(() => null);
+          if (String(proof?.genesis_hash || '').replace(/^0x/i, '').toLowerCase() === expectedGenesis) {
+            return candidate;
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const live = hits.find(Boolean);
+    if (live) return live;
+  }
+  return null;
+}
+
 export async function probeMailboxOffers(timeoutMs = 8000, gwModels = []) {
   const url = assertOfficialUrl(`${OFFICIAL_LINKS.mailboxTestnet}/api/session-offers?limit=100`);
   const controller = new AbortController();
@@ -562,16 +642,16 @@ export async function probeMailboxOffers(timeoutMs = 8000, gwModels = []) {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.10.0', Accept: 'application/json' },
       signal: controller.signal,
     });
-    if (!res.ok) return { ok: false, statusCode: res.status, offerCount: 0, miner: null };
+    if (!res.ok) return { ok: false, statusCode: res.status, offerCount: 0, miner: null, rawJson: null };
     const json = await res.json().catch(() => null);
     const list = Array.isArray(json?.data) ? json.data : Array.isArray(json?.offers) ? json.offers : [];
     const miner = selectMailboxDirectOffer(json, gwModels);
-    return { ok: true, statusCode: res.status, offerCount: list.length, miner };
+    return { ok: true, statusCode: res.status, offerCount: list.length, miner, rawJson: json };
   } catch (err) {
-    return { ok: false, statusCode: 0, offerCount: 0, miner: null, error: err?.message || String(err) };
+    return { ok: false, statusCode: 0, offerCount: 0, miner: null, rawJson: null, error: err?.message || String(err) };
   } finally {
     clearTimeout(timer);
   }
@@ -999,7 +1079,24 @@ export async function runAutopilot(lang = 'en', options = {}) {
       }
 
       // 1) Auto-Spend lane check (bounded continuous Testnet inference to mint Agent Vouchers)
-      if (autoSpend && walletReady && keystoreAddress && tn.ok && tn.genesisVerified) {
+      // Block ONLY on a confirmed wrong-chain genesis hash; allow proceeding during transient HTTP RPC timeouts because /session/info-proof and @flop-labs/cli verify exact Testnet genesis independently
+      const confirmedWrongGenesis =
+        tn.ok &&
+        typeof tn.genesisHash === 'string' &&
+        tn.genesisHash !== 'unavailable' &&
+        !tn.genesisVerified;
+
+      if (walletReady && keystoreAddress && balance?.ok) {
+        const curSpend = loadSpendState(keystoreAddress) || { address: keystoreAddress };
+        saveSpendState(keystoreAddress, {
+          ...curSpend,
+          address: keystoreAddress,
+          lastKnownFreeFlop: balance.freeFlop,
+          lastKnownBalanceAt: new Date().toISOString(),
+        });
+      }
+
+      if (autoSpend && walletReady && keystoreAddress && !confirmedWrongGenesis) {
         const spendState = loadSpendState(keystoreAddress);
         const spendGate = shouldAttemptAutoSpend({
           enabled: autoSpend,
@@ -1011,6 +1108,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
           targetCapFlop: rawCapFlop,
           freeFlop: balance?.ok ? balance.freeFlop : null,
           minBalanceFlop,
+          cachedFreeFlop: spendState?.lastKnownFreeFlop ?? null,
+          cachedBalanceAt: spendState?.lastKnownBalanceAt ?? null,
         });
 
         if (!spendGate.attempt) {
@@ -1018,6 +1117,11 @@ export async function runAutopilot(lang = 'en', options = {}) {
         } else if (!capCheck.allow) {
           console.log(`[${ts()}] [SPEND-SKIP] ${capCheck.reason}`);
         } else {
+          if (capCheck.reason === 'cached_balance_cushion') {
+            console.log(
+              `[${ts()}] [SPEND-INFO] Using recent cached balance cushion (${Number(spendState?.lastKnownFreeFlop).toFixed(4)} FLOP) during transient HTTP RPC slowdown.`
+            );
+          }
           if (faucet?.inferenceSpendUrl) {
             console.log(`[${ts()}] [ALERT] Faucet published inferenceSpendUrl: ${faucet.inferenceSpendUrl}`);
           }
@@ -1029,6 +1133,20 @@ export async function runAutopilot(lang = 'en', options = {}) {
             probeGatewayWalletEnrollment(keystoreAddress),
             findDirectOfferMiner(),
           ]);
+
+          let mailboxRelayMiner = null;
+          if (!relayProbe.miner && !mailboxProbe.miner && mailboxProbe.ok && mailboxProbe.rawJson) {
+            mailboxRelayMiner = await probeMailboxRelayFallback(
+              mailboxProbe.rawJson,
+              gw?.models || [],
+              { totalCount: rotationIdx }
+            );
+            if (mailboxRelayMiner) {
+              console.log(
+                `[${ts()}] [ALERT] Mailbox->Relay fallback found live verified miner (${mailboxRelayMiner.address} · ${mailboxRelayMiner.model}) while /api/miner-relay returned HTTP ${relayProbe.statusCode || 0}!`
+              );
+            }
+          }
 
           if (relayProbe.ok && relayProbe.miner) {
             console.log(
@@ -1046,7 +1164,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
             );
           }
 
-          const directMiner = relayProbe.miner || mailboxProbe.miner || fallbackMiner;
+          const directMiner = relayProbe.miner || mailboxRelayMiner || mailboxProbe.miner || fallbackMiner;
 
           const activeEnroll = brokerProbe.enrollOpen
             ? { open: true, message: brokerProbe.message, baseUrl: brokerProbe.baseUrl }
@@ -1116,6 +1234,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 maxFlop: txCapFlop,
                 prompt,
               });
+              const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
               saveSpendState(keystoreAddress, {
                 ...spent,
                 address: keystoreAddress,
@@ -1123,6 +1242,12 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 totalCount: (spendState?.totalCount || 0) + 1,
                 consecutiveErrors: 0,
                 lastError: null,
+                ...(Number.isFinite(Number(prevEst))
+                  ? {
+                      lastKnownFreeFlop: Math.max(0, Number(prevEst) - txCapFlop - 0.055),
+                      lastKnownBalanceAt: balance?.ok ? new Date().toISOString() : spendState?.lastKnownBalanceAt || new Date().toISOString(),
+                    }
+                  : {}),
               });
               const savedClaim = loadSavedClaimState(keystoreAddress);
               if (savedClaim && (savedClaim.status === 'agent_spend_missing' || savedClaim.status === 'rollover_spend_required')) {
@@ -1176,6 +1301,14 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 });
               }
               if (res.ok) {
+                const curSpend = loadSpendState(keystoreAddress) || { address: keystoreAddress };
+                const prevEst = Number.isFinite(Number(curSpend.lastKnownFreeFlop)) ? Number(curSpend.lastKnownFreeFlop) : 0;
+                saveSpendState(keystoreAddress, {
+                  ...curSpend,
+                  address: keystoreAddress,
+                  lastKnownFreeFlop: prevEst + 10,
+                  lastKnownBalanceAt: new Date().toISOString(),
+                });
                 console.log(
                   `[${ts()}] [CLAIM-SUCCESS] 10 test $FLOP submitted! address=${res.address} nonce=${res.nonce} txHash=${res.response?.txHash || 'pending'}`
                 );
