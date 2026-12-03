@@ -349,6 +349,18 @@ test('Autopilot claim gate enforces health readiness, verified testnet, and 24h 
     }).probe,
     true
   );
+  // Zero-drift 24h sniper switches to 3m cadence right after rolling 24h grant window clears
+  const sniperDue = shouldProbeFaucet({
+    savedState: {
+      txHash: '0xabc',
+      status: 'included',
+      lastGrantAt: '2026-11-24T23:59:00Z',
+      lastFaucetProbeAt: '2026-11-25T23:56:00Z',
+    },
+    nowMs: now,
+  });
+  assert.equal(sniperDue.probe, true);
+  assert.equal(sniperDue.reason, 'sniper_24h_due');
 });
 
 test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validator work strictly', () => {
@@ -597,7 +609,7 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.10\.1/);
+  assert.match(ver, /flop-kit v1\.11\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

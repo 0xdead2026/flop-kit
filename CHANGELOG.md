@@ -2,6 +2,13 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.11.0] - 2026-12-03
+
+### Added
+- **4× Wider Multi-Page Mailbox Discovery:** `probeMailboxOffers()` now fetches 4 parallel pages (`400` newest signed offers across `offset=0..300`) and `probeMailboxRelayFallback()` scans up to `60` unique eligible miners (`minEscrow <= maxFlop`) in batches of `10`.
+- **Zero-Drift 24h Faucet Sniper:** Once the rolling 24h cooldown from `lastGrantAt` expires, `shouldProbeFaucet()` automatically enters `3m` sniper cadence (`sniper_24h_due`, preserving full `35m` `HTTP 429` backoff) to eliminate daily rolling clock drift.
+- **11-Minute Cooperative Settlement Tolerance:** Raised `executeDirectSessionSpend()` timeout from `480s` to `660s` to let congested Testnet settlements finish cleanly without burning extra gas.
+
 ## [1.10.1] - 2026-12-03
 
 ### Fixed

@@ -135,6 +135,7 @@ export function shouldProbeFaucet({
   nowMs = Date.now(),
   minIntervalMinutes = 20,
   rateLimitBackoffMinutes = 35,
+  sniperIntervalMinutes = 3,
 }) {
   if (!savedState) return { probe: true, reason: 'no_saved_state' };
 
@@ -150,14 +151,19 @@ export function shouldProbeFaucet({
     Boolean(savedState.txHash) &&
     (!savedState.status || successStatuses.has(savedState.status));
   const isServerCooldown = cooldownStatuses.has(savedState.status);
+  let justCleared24hCooldown = false;
   if (isGrantCooldown || isServerCooldown) {
     const refIso = isGrantCooldown
       ? savedState.lastGrantAt || savedState.updatedAt || ''
       : savedState.updatedAt || '';
     const refMs = Date.parse(refIso);
-    if (Number.isFinite(refMs) && nowMs - refMs < COOLDOWN_MS) {
-      const hoursLeft = ((COOLDOWN_MS - (nowMs - refMs)) / 3600000).toFixed(1);
-      return { probe: false, reason: `cooldown_active (${hoursLeft}h left)` };
+    if (Number.isFinite(refMs)) {
+      if (nowMs - refMs < COOLDOWN_MS) {
+        const hoursLeft = ((COOLDOWN_MS - (nowMs - refMs)) / 3600000).toFixed(1);
+        return { probe: false, reason: `cooldown_active (${hoursLeft}h left)` };
+      }
+      // 24h rolling window just unlocked: switch to zero-drift sniper cadence to minimize daily clock drift
+      justCleared24hCooldown = true;
     }
   }
 
@@ -174,15 +180,18 @@ export function shouldProbeFaucet({
     }
   }
 
+  const effectiveMinMinutes = justCleared24hCooldown
+    ? Math.min(minIntervalMinutes, sniperIntervalMinutes)
+    : minIntervalMinutes;
   const lastProbeIso = savedState.lastFaucetProbeAt || (savedState.status === 'faucet_busy' ? savedState.updatedAt : '');
   const lastProbeMs = Date.parse(lastProbeIso || '');
-  const minWaitMs = minIntervalMinutes * 60_000;
+  const minWaitMs = effectiveMinMinutes * 60_000;
   if (Number.isFinite(lastProbeMs) && nowMs - lastProbeMs < minWaitMs) {
     const minsLeft = Math.ceil((minWaitMs - (nowMs - lastProbeMs)) / 60_000);
     return { probe: false, reason: `faucet_poll_interval (${minsLeft}m left)` };
   }
 
-  return { probe: true, reason: 'due' };
+  return { probe: true, reason: justCleared24hCooldown ? 'sniper_24h_due' : 'due' };
 }
 
 export const AGENT_INFERENCE_PROMPTS = Object.freeze([
@@ -616,19 +625,19 @@ export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount 
 export async function probeMailboxRelayFallback(
   mailboxJson,
   gwModels = [],
-  { totalCount = 0, maxFlop = null, maxCandidates = 48 } = {}
+  { totalCount = 0, maxFlop = null, maxCandidates = 60 } = {}
 ) {
   const candidates = extractMailboxRelayCandidates(mailboxJson, gwModels, { totalCount, maxFlop }).slice(0, maxCandidates);
   if (!candidates.length) return null;
   const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
-  for (let i = 0; i < candidates.length; i += 6) {
-    const batch = candidates.slice(i, i + 6);
+  for (let i = 0; i < candidates.length; i += 10) {
+    const batch = candidates.slice(i, i + 10);
     const hits = await Promise.all(
       batch.map(async (candidate) => {
         try {
           const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.10.1' },
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.11.0' },
             body: JSON.stringify({ challenge: '0'.repeat(64) }),
             signal: AbortSignal.timeout(4500),
           });
@@ -649,26 +658,52 @@ export async function probeMailboxRelayFallback(
   return null;
 }
 
-export async function probeMailboxOffers(timeoutMs = 8000, gwModels = []) {
-  const url = assertOfficialUrl(`${OFFICIAL_LINKS.mailboxTestnet}/api/session-offers?limit=100`);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.10.0', Accept: 'application/json' },
-      signal: controller.signal,
-    });
-    if (!res.ok) return { ok: false, statusCode: res.status, offerCount: 0, miner: null, rawJson: null };
-    const json = await res.json().catch(() => null);
-    const list = Array.isArray(json?.data) ? json.data : Array.isArray(json?.offers) ? json.offers : [];
-    const miner = selectMailboxDirectOffer(json, gwModels);
-    return { ok: true, statusCode: res.status, offerCount: list.length, miner, rawJson: json };
-  } catch (err) {
-    return { ok: false, statusCode: 0, offerCount: 0, miner: null, rawJson: null, error: err?.message || String(err) };
-  } finally {
-    clearTimeout(timer);
+export async function probeMailboxOffers(timeoutMs = 10000, gwModels = [], pageCount = 4) {
+  const pages = Math.max(1, Math.min(6, Number(pageCount) || 4));
+  const offsets = Array.from({ length: pages }, (_, i) => i * 100);
+  const fetchPage = async (offset) => {
+    const url = assertOfficialUrl(`${OFFICIAL_LINKS.mailboxTestnet}/api/session-offers?limit=100&offset=${offset}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { 'User-Agent': 'flop-kit/1.11.0', Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!res.ok) return { ok: false, statusCode: res.status, items: [] };
+      const json = await res.json().catch(() => null);
+      const items = Array.isArray(json?.data) ? json.data : Array.isArray(json?.offers) ? json.offers : [];
+      return { ok: true, statusCode: res.status, items };
+    } catch (err) {
+      return { ok: false, statusCode: 0, items: [], error: err?.message || String(err) };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const results = await Promise.all(offsets.map((off) => fetchPage(off)));
+  const okPages = results.filter((r) => r.ok);
+  if (!okPages.length) {
+    return {
+      ok: false,
+      statusCode: results[0]?.statusCode || 0,
+      offerCount: 0,
+      miner: null,
+      rawJson: null,
+      error: results[0]?.error,
+    };
   }
+  const combined = okPages.flatMap((r) => r.items);
+  const combinedJson = { data: combined };
+  const miner = selectMailboxDirectOffer(combinedJson, gwModels);
+  return {
+    ok: true,
+    statusCode: okPages[0].statusCode,
+    offerCount: combined.length,
+    miner,
+    rawJson: combinedJson,
+  };
 }
 
 export async function findDirectOfferMiner(timeoutMs = 8000) {
@@ -924,8 +959,8 @@ async function executeDirectSessionSpend({
       let err = '';
       const timer = setTimeout(() => {
         child.kill('SIGTERM');
-        reject(new Error('Direct session run timed out after 480s'));
-      }, 480000);
+        reject(new Error('Direct session run timed out after 660s'));
+      }, 660000);
       child.stdout.on('data', (d) => {
         out += d.toString();
       });
