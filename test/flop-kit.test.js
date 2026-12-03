@@ -459,25 +459,27 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   );
   assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: null, minBalanceFlop: 0 }).allow, true);
 
-  // Mailbox -> Relay fallback extracts unique active miners with gateway model resolution and rotates by totalCount
+  // Mailbox -> Relay fallback extracts unique active miners within minEscrow <= maxFlop and rotates by totalCount
   const mbFallback = extractMailboxRelayCandidates(
     {
       data: [
-        { offer: { miner: '5BlacklistedMiner1111111111111111111111111111', modelHash: '0xabc' }, onChainFacts: { blacklisted: true } },
-        { offer: { miner: '5ActiveMinerOne11111111111111111111111111111', modelHash: '0xabc' }, onChainFacts: { active: true } },
-        { offer: { miner: '5ActiveMinerOne11111111111111111111111111111', modelHash: '0xabc' }, onChainFacts: { active: true } },
-        { offer: { miner: '5ActiveMinerTwo22222222222222222222222222222', modelHash: '0xdef' }, onChainFacts: { active: true } },
+        { offer: { miner: '5BlacklistedMiner1111111111111111111111111111', modelHash: '0xabc', minEscrow: '20000000001' }, onChainFacts: { blacklisted: true } },
+        { offer: { miner: '5MillionEscrowMiner11111111111111111111111111', modelHash: '0xabc', minEscrow: '1000000000000000000000000' }, onChainFacts: { active: true } },
+        { offer: { miner: '5ActiveMinerOne11111111111111111111111111111', modelHash: '0xabc', minEscrow: '20000000001', maxDuration: '1200' }, onChainFacts: { active: true } },
+        { offer: { miner: '5ActiveMinerOne11111111111111111111111111111', modelHash: '0xabc', minEscrow: '20000000001', maxDuration: '1200' }, onChainFacts: { active: true } },
+        { offer: { miner: '5ActiveMinerTwo22222222222222222222222222222', modelHash: '0xdef', minEscrow: '250000000000000000', maxDuration: '1200' }, onChainFacts: { active: true } },
       ],
     },
     [
       { id: 'qwen/qwen3-14b', modelHash: '0xabc' },
       { id: 'qwen/qwen3-8b', modelHash: '0xdef' },
     ],
-    { totalCount: 1 }
+    { totalCount: 1, maxFlop: 0.25 }
   );
   assert.equal(mbFallback.length, 2);
   assert.equal(mbFallback[0].address, '5ActiveMinerTwo22222222222222222222222222222');
   assert.equal(mbFallback[0].model, 'qwen/qwen3-8b');
+  assert.equal(mbFallback[0].maxDuration, 1200);
   assert.equal(mbFallback[0].endpoint, 'https://chat.flop.network/api/miner-session/5ActiveMinerTwo22222222222222222222222222222');
 
   // Active CLI override only accepts official @flop-labs/cli@semver
@@ -595,7 +597,7 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.10\.0/);
+  assert.match(ver, /flop-kit v1\.10\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

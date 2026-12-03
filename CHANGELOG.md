@@ -2,6 +2,12 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.10.1] - 2026-12-03
+
+### Fixed
+- Filtered out mailbox signed offers whose `minEscrow` exceeds the configured `--spend-max-flop` (e.g., miners setting `1,000,000 FLOP` to pause small public offers), eliminating wasted `SESSION_FAILED` retries and CPU spikes.
+- Passed `--max-duration 1200` explicitly to `@flop-labs/cli session run` to match live signed offers (`maxDuration: 1200`).
+
 ## [1.10.0] - 2026-12-03
 
 ### Added

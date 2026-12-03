@@ -565,7 +565,7 @@ export function selectMailboxDirectOffer(json, gwModels = []) {
   return null;
 }
 
-export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount = 0 } = {}) {
+export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount = 0, maxFlop = null } = {}) {
   const list = Array.isArray(json?.data)
     ? json.data
     : Array.isArray(json?.offers)
@@ -577,21 +577,31 @@ export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount 
   for (const m of gwModels || []) {
     if (m?.modelHash && m?.id) modelByHash.set(String(m.modelHash).toLowerCase(), m.id);
   }
+  const maxFlopPlanck =
+    Number(maxFlop) > 0 ? BigInt(Math.round(Number(maxFlop) * 1e6)) * 10n ** 12n : null;
   const seen = new Map();
   for (const item of list) {
     const m = item?.offer || item;
     const facts = item?.onChainFacts;
     if (facts && (facts.active === false || facts.blacklisted === true)) continue;
     const address = m?.miner || m?.minerAddress || m?.address || item?.miner || null;
-    if (!address || typeof address !== 'string' || address.length < 20 || seen.has(address)) continue;
+    if (!address || typeof address !== 'string' || address.length < 20) continue;
+    // Skip offers whose minEscrow exceeds our configured spend cap (e.g. miners setting 1,000,000 FLOP to pause public small offers)
+    const rawMinEscrow = m?.minEscrow !== undefined && m?.minEscrow !== null ? String(m.minEscrow) : null;
+    const minEscrowPlanck = rawMinEscrow && /^\d+$/.test(rawMinEscrow) ? BigInt(rawMinEscrow) : 0n;
+    if (maxFlopPlanck !== null && minEscrowPlanck > maxFlopPlanck) continue;
+    if (seen.has(address)) continue;
     const mHash = m?.modelHash ? String(m.modelHash).toLowerCase() : null;
     const model = m?.model || item?.model || (mHash ? modelByHash.get(mHash) : null) || null;
     if (!model) continue;
+    const rawDur = Number(m?.maxDuration);
     seen.set(address, {
       address,
       model,
       endpoint: `https://chat.flop.network/api/miner-session/${address}`,
       indexerUrl: OFFICIAL_LINKS.mailboxTestnet,
+      minEscrowPlanck: minEscrowPlanck.toString(),
+      maxDuration: Number.isFinite(rawDur) && rawDur > 0 ? Math.min(rawDur, 1200) : 1200,
       venueVerified: true,
       via: 'offer',
       discoveredVia: 'mailbox_relay_fallback',
@@ -603,8 +613,12 @@ export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount 
   return [...all.slice(offset), ...all.slice(0, offset)];
 }
 
-export async function probeMailboxRelayFallback(mailboxJson, gwModels = [], { totalCount = 0, maxCandidates = 36 } = {}) {
-  const candidates = extractMailboxRelayCandidates(mailboxJson, gwModels, { totalCount }).slice(0, maxCandidates);
+export async function probeMailboxRelayFallback(
+  mailboxJson,
+  gwModels = [],
+  { totalCount = 0, maxFlop = null, maxCandidates = 48 } = {}
+) {
+  const candidates = extractMailboxRelayCandidates(mailboxJson, gwModels, { totalCount, maxFlop }).slice(0, maxCandidates);
   if (!candidates.length) return null;
   const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
   for (let i = 0; i < candidates.length; i += 6) {
@@ -614,7 +628,7 @@ export async function probeMailboxRelayFallback(mailboxJson, gwModels = [], { to
         try {
           const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.10.0' },
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.10.1' },
             body: JSON.stringify({ challenge: '0'.repeat(64) }),
             signal: AbortSignal.timeout(4500),
           });
@@ -852,6 +866,7 @@ async function executeDirectSessionSpend({
   via = 'offer',
   model,
   maxFlop,
+  maxDuration = 1200,
   prompt = AGENT_INFERENCE_PROMPTS[0],
 }) {
   const parsedEndpoint = new URL(assertOfficialUrl(endpoint));
@@ -891,6 +906,8 @@ async function executeDirectSessionSpend({
       String(maxFlop),
       '--max-tokens',
       '128',
+      '--max-duration',
+      String(maxDuration),
       '--via',
       via,
       '--json',
@@ -1139,7 +1156,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
             mailboxRelayMiner = await probeMailboxRelayFallback(
               mailboxProbe.rawJson,
               gw?.models || [],
-              { totalCount: rotationIdx }
+              { totalCount: rotationIdx, maxFlop: capCheck.capFlop }
             );
             if (mailboxRelayMiner) {
               console.log(
@@ -1232,6 +1249,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 via: directMiner.via || 'offer',
                 model: targetModel,
                 maxFlop: txCapFlop,
+                maxDuration: directMiner.maxDuration || 1200,
                 prompt,
               });
               const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
