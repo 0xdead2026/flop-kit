@@ -2,6 +2,13 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.9.2] - 2026-12-03
+
+### Fixed
+- Made `resolveBalanceAdjustedSpendCap()` fail-safe (`balance_rpc_unavailable`) when a gas reserve (`--min-balance-flop > 0`) is configured and live RPC balance temporarily times out.
+- Switched faucet polling to an 8-minute refill cadence when the wallet is waiting at the gas reserve floor (vs 20m while flush), preserving full 35m `HTTP 429` backoff.
+- Increased default Testnet HTTP JSON-RPC timeouts to `15s` for higher resilience under Testnet RPC congestion.
+
 ## [1.9.1] - 2026-12-03
 
 ### Fixed
