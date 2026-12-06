@@ -24,7 +24,7 @@ TIMER_INTERVAL="${FLOP_AUTOPILOT_TIMER_INTERVAL:-5min}"
 WATCHER_INTERVAL="${FLOP_WATCHER_TIMER_INTERVAL:-15min}"
 AUTO_SPEND_FLAG=""
 if [[ "${FLOP_AUTO_SPEND:-0}" == "1" ]]; then
-  AUTO_SPEND_FLAG="--auto-spend --spend-max-flop ${FLOP_SPEND_MAX_FLOP:-0.15} --spend-interval-hours ${FLOP_SPEND_INTERVAL_HOURS:-0.12} --min-balance-flop ${FLOP_MIN_BALANCE_FLOP:-0.30}"
+  AUTO_SPEND_FLAG="--auto-spend --spend-max-flop ${FLOP_SPEND_MAX_FLOP:-0.15} --spend-interval-hours ${FLOP_SPEND_INTERVAL_HOURS:-0.12} --min-balance-flop ${FLOP_MIN_BALANCE_FLOP:-0.30} --max-fee-flop ${FLOP_MAX_FEE_FLOP:-0.25}"
 fi
 
 if [[ "${EUID}" -ne 0 ]]; then
@@ -113,8 +113,8 @@ Environment=NODE_OPTIONS=--max-old-space-size=256
 EnvironmentFile=${ENV_FILE}
 EnvironmentFile=-${WATCHER_ENV_FILE}
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/bin/flop-kit.js autopilot --once --keystore ${KEYSTORE_PATH} ${AUTO_SPEND_FLAG}
-TimeoutStartSec=540
-MemoryMax=350M
+TimeoutStartSec=720
+MemoryMax=450M
 StandardOutput=journal
 StandardError=journal
 EOF

@@ -436,6 +436,9 @@ const BLAKE2B_SIGMA = [
 const MASK64 = (1n << 64n) - 1n;
 // twox128("System") + twox128("Account")
 const SYSTEM_ACCOUNT_PREFIX = '26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9';
+// twox128("TransactionPayment") + twox128("NextFeeMultiplier")
+export const NEXT_FEE_MULTIPLIER_KEY =
+  '0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc';
 
 export function ss58ToPublicKey(address) {
   const s = String(address || '').trim();
@@ -551,6 +554,52 @@ export async function fetchAccountBalance(address, networkKey = 'testnet', timeo
       reservedPlanck: null,
       freeFlop: null,
       reservedFlop: null,
+      error: err?.message || String(err),
+    };
+  }
+}
+
+export function decodeFeeMultiplierStorage(hexValue) {
+  if (!hexValue || typeof hexValue !== 'string' || !hexValue.startsWith('0x')) {
+    return { multiplier: 1, raw: '1000000000000000000' };
+  }
+  const buf = Buffer.from(hexValue.slice(2), 'hex');
+  if (buf.length < 16) {
+    return { multiplier: 1, raw: '1000000000000000000' };
+  }
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const val = dv.getBigUint64(0, true) + (dv.getBigUint64(8, true) << 64n);
+  return {
+    multiplier: Number(val) / 1e18,
+    raw: val.toString(),
+  };
+}
+
+export function estimateChannelGasFlop(multiplier = 1) {
+  const m = Number.isFinite(Number(multiplier)) && Number(multiplier) > 0 ? Number(multiplier) : 1;
+  // Empirically calibrated on FLOP Testnet openChannelWithProfiledOffer: ~0.03 base/length + ~0.025 * NextFeeMultiplier
+  return Number((0.03 + 0.025 * m).toFixed(4));
+}
+
+export async function fetchFeeMultiplier(networkKey = 'testnet', timeoutMs = 15000) {
+  const net = NETWORKS[networkKey];
+  if (!net) throw new Error(`Unknown network: ${networkKey}`);
+  try {
+    const rawHex = await jsonRpcCall(net.rpcHttp, 'state_getStorage', [NEXT_FEE_MULTIPLIER_KEY], timeoutMs);
+    const decoded = decodeFeeMultiplierStorage(rawHex);
+    return {
+      ok: true,
+      network: networkKey,
+      ...decoded,
+      estimatedGasFlop: estimateChannelGasFlop(decoded.multiplier),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      network: networkKey,
+      multiplier: null,
+      raw: null,
+      estimatedGasFlop: null,
       error: err?.message || String(err),
     };
   }

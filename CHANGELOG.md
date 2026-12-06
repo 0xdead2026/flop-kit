@@ -2,6 +2,12 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.12.1] - 2026-12-06
+
+### Added
+- **Live On-Chain Gas Spike Guard (`TransactionPayment.NextFeeMultiplier`):** Added zero-dependency `fetchFeeMultiplier()`, `decodeFeeMultiplierStorage()`, and `estimateChannelGasFlop()` to `src/rpc.js` plus `--max-fee-flop` (default `0.25` FLOP) on `flop-kit autopilot`.
+- Before opening a Testnet payment channel, `autopilot` reads the live Substrate `NextFeeMultiplier` over HTTPS JSON-RPC, logs `GAS(mult=... est=...)`, skips spends with `high_gas_fee` when Testnet congestion drives channel-open fees above `--max-fee-flop` (protecting wallet balances during 100×–300× fee spikes), fails safe (`fee_multiplier_unavailable`) if the multiplier cannot be read, and dynamically reserves `1.5×` live gas headroom so dynamic fees cannot trigger `Token::FundsUnavailable`.
+
 ## [1.12.0] - 2026-12-06
 
 ### Added

@@ -51,7 +51,9 @@ import {
 import {
   assertOfficialUrl,
   buildSystemAccountStorageKey,
+  decodeFeeMultiplierStorage,
   decodeSystemAccountStorage,
+  estimateChannelGasFlop,
   hexBlockToNumber,
   isOfficialFlopHost,
   parseFaucetApiProbe,
@@ -472,6 +474,40 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   );
   assert.equal(resolveBalanceAdjustedSpendCap({ targetCapFlop: 0.15, freeFlop: null, minBalanceFlop: 0 }).allow, true);
 
+  // Dynamic NextFeeMultiplier gas spike guard protects wallet balances during Testnet congestion spikes
+  const liveSpike = decodeFeeMultiplierStorage('0x43fd8e28ff21fc501200000000000000');
+  assert.ok(liveSpike.multiplier > 337 && liveSpike.multiplier < 338);
+  assert.equal(estimateChannelGasFlop(1), 0.055);
+  assert.equal(estimateChannelGasFlop(100), 2.53);
+  const blockedHighGas = resolveBalanceAdjustedSpendCap({
+    targetCapFlop: 9.9,
+    freeFlop: 10.1,
+    minBalanceFlop: 0.25,
+    feeMultiplier: liveSpike.multiplier,
+    maxFeeFlop: 0.25,
+  });
+  assert.equal(blockedHighGas.allow, false);
+  assert.match(blockedHighGas.reason, /^high_gas_fee/);
+  assert.equal(
+    resolveBalanceAdjustedSpendCap({
+      targetCapFlop: 9.9,
+      freeFlop: 10.1,
+      minBalanceFlop: 0.25,
+      feeMultiplier: null,
+      maxFeeFlop: 0.25,
+    }).reason,
+    'fee_multiplier_unavailable'
+  );
+  const normalGas = resolveBalanceAdjustedSpendCap({
+    targetCapFlop: 9.9,
+    freeFlop: 1.0522,
+    minBalanceFlop: 0.25,
+    feeMultiplier: 1.0,
+    maxFeeFlop: 0.25,
+  });
+  assert.equal(normalGas.allow, true);
+  assert.equal(normalGas.capFlop, 0.7197);
+
   // Mailbox -> Relay fallback extracts unique active miners within minEscrow <= maxFlop and rotates by totalCount
   const mbFallback = extractMailboxRelayCandidates(
     {
@@ -610,7 +646,7 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.12\.0/);
+  assert.match(ver, /flop-kit v1\.12\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

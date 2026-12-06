@@ -48,6 +48,7 @@ export function parseArgs(argv) {
     spendMaxFlop: 0.01,
     spendIntervalHours: 6,
     minBalanceFlop: 0.25,
+    maxFeeFlop: 0.25,
   };
   const positional = [];
 
@@ -80,6 +81,9 @@ export function parseArgs(argv) {
     else if (a === '--min-balance-flop') {
       const v = Number(args[++i]);
       if (Number.isFinite(v) && v >= 0) flags.minBalanceFlop = v;
+    } else if (a === '--max-fee-flop') {
+      const v = Number(args[++i]);
+      if (Number.isFinite(v) && v >= 0) flags.maxFeeFlop = v;
     }
     else positional.push(a);
   }
@@ -124,6 +128,7 @@ function printHelp(lang) {
     '  --spend-max-flop <N>      Max $FLOP per autopilot inference tx (default: 0.01)',
     '  --spend-interval-hours <N> Min hours between autopilot spend txs (default: 6)',
     '  --min-balance-flop <N>    Minimum free $FLOP gas reserve kept by autopilot (default: 0.25)',
+    '  --max-fee-flop <N>        Skip spend if live Testnet gas fee exceeds N $FLOP (default: 0.25)',
     '  --auto-upgrade-cli        Allow watcher to smoke-test and upgrade @flop-labs/cli pin',
     '  --auto-pull-repo          Allow watcher to fast-forward clean git main and verify tests',
     '  --env-file <path>         EnvironmentFile written by watcher for FLOP_CLI_PACKAGE',
@@ -183,6 +188,7 @@ async function main() {
       spendMaxFlop: flags.spendMaxFlop,
       spendIntervalHours: flags.spendIntervalHours,
       minBalanceFlop: flags.minBalanceFlop,
+      maxFeeFlop: flags.maxFeeFlop,
     });
   } else if (command === 'watcher') {
     await runWatcher(lang, {

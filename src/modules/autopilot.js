@@ -20,7 +20,9 @@ import { c, drawBox, formatNum } from '../ansi.js';
 import { NETWORKS, OFFICIAL_CLI, OFFICIAL_LINKS } from '../constants.js';
 import {
   assertOfficialUrl,
+  estimateChannelGasFlop,
   fetchAccountBalance,
+  fetchFeeMultiplier,
   fetchNetworkSnapshot,
   probeFaucetIdentity,
   probeGatewayStatus,
@@ -242,18 +244,42 @@ export function resolveBalanceAdjustedSpendCap({
   freeFlop,
   minBalanceFlop = 0.25,
   estimatedGasFlop = 0.055,
+  feeMultiplier = undefined,
+  maxFeeFlop = 0.25,
   cachedFreeFlop = null,
   cachedBalanceAt = null,
   nowMs = Date.now(),
 }) {
   const target = Number(targetCapFlop) > 0 ? Number(targetCapFlop) : 0.01;
   const reserve = Number.isFinite(Number(minBalanceFlop)) && Number(minBalanceFlop) >= 0 ? Number(minBalanceFlop) : 0.25;
+  const feeCap = Number.isFinite(Number(maxFeeFlop)) && Number(maxFeeFlop) > 0 ? Number(maxFeeFlop) : 0;
+
+  let effectiveGas = Number(estimatedGasFlop) > 0 ? Number(estimatedGasFlop) : 0.055;
+  if (feeMultiplier !== undefined) {
+    if (feeMultiplier === null || !Number.isFinite(Number(feeMultiplier))) {
+      if (feeCap > 0) {
+        return { allow: false, capFlop: 0, reason: 'fee_multiplier_unavailable' };
+      }
+    } else {
+      const liveGas = estimateChannelGasFlop(Number(feeMultiplier));
+      if (feeCap > 0 && liveGas > feeCap) {
+        return {
+          allow: false,
+          capFlop: 0,
+          reason: `high_gas_fee (mult=${Number(feeMultiplier).toFixed(1)}x, estGas=${liveGas.toFixed(4)} FLOP > maxFee=${feeCap.toFixed(2)} FLOP)`,
+        };
+      }
+      // Reserve 1.5x live gas headroom so dynamic block congestion cannot trigger FundsUnavailable
+      effectiveGas = Math.max(effectiveGas, Number((liveGas * 1.5).toFixed(4)));
+    }
+  }
+
   if (freeFlop === null || freeFlop === undefined || !Number.isFinite(Number(freeFlop))) {
     // Allow spending during transient HTTP RPC congestion ONLY if a recent (<3h) cached balance has a >=0.5 FLOP cushion above reserve+spend
     const cached = Number(cachedFreeFlop);
     const cachedMs = Date.parse(cachedBalanceAt || '');
     const cacheFresh = Number.isFinite(cachedMs) && nowMs - cachedMs < 3 * 3600 * 1000;
-    if (cacheFresh && Number.isFinite(cached) && cached >= reserve + target + estimatedGasFlop + 0.5) {
+    if (cacheFresh && Number.isFinite(cached) && cached >= reserve + target + effectiveGas + 0.5) {
       return { allow: true, capFlop: target, reason: 'cached_balance_cushion' };
     }
     // Fail-safe when a gas reserve is configured so RPC hiccups never drain below reserve
@@ -262,12 +288,12 @@ export function resolveBalanceAdjustedSpendCap({
     }
     return { allow: true, capFlop: target, reason: 'balance_unknown_proceed' };
   }
-  const available = Number(freeFlop) - reserve - estimatedGasFlop;
+  const available = Number(freeFlop) - reserve - effectiveGas;
   if (available < 0.01) {
     return {
       allow: false,
       capFlop: 0,
-      reason: `low_balance_reserve (free=${Number(freeFlop).toFixed(4)} FLOP, reserve=${reserve.toFixed(2)} FLOP)`,
+      reason: `low_balance_reserve (free=${Number(freeFlop).toFixed(4)} FLOP, reserve=${reserve.toFixed(2)} FLOP, estGas=${effectiveGas.toFixed(4)} FLOP)`,
     };
   }
   const adjusted = Number(Math.min(target, available).toFixed(4));
@@ -1033,8 +1059,20 @@ export async function runAutopilot(lang = 'en', options = {}) {
   const spendMaxFlop = Number(options.spendMaxFlop) > 0 ? Number(options.spendMaxFlop) : 0.01;
   const spendIntervalHours = Number(options.spendIntervalHours) > 0 ? Number(options.spendIntervalHours) : 6;
   const minBalanceFlop =
-    Number.isFinite(Number(options.minBalanceFlop)) && Number(options.minBalanceFlop) >= 0
+    options.minBalanceFlop !== undefined &&
+    options.minBalanceFlop !== null &&
+    options.minBalanceFlop !== '' &&
+    Number.isFinite(Number(options.minBalanceFlop)) &&
+    Number(options.minBalanceFlop) >= 0
       ? Number(options.minBalanceFlop)
+      : 0.25;
+  const maxFeeFlop =
+    options.maxFeeFlop !== undefined &&
+    options.maxFeeFlop !== null &&
+    options.maxFeeFlop !== '' &&
+    Number.isFinite(Number(options.maxFeeFlop)) &&
+    Number(options.maxFeeFlop) >= 0
+      ? Number(options.maxFeeFlop)
       : 0.25;
   const activeCliPackage = resolveActiveCliPackage();
 
@@ -1058,7 +1096,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         `Address:          ${keystoreAddress ? c.white(keystoreAddress) : c.gray('monitor-only (no keystore)')}`,
         `Official CLI:     ${c.cyan(activeCliPackage)}`,
         `Daily Auto-Claim: ${walletReady ? c.brightGreen('ENABLED (10 $FLOP / 24h when ready)') : c.yellow(`MONITOR-ONLY (set ${passwordEnvName} + keystore)`)}`,
-        `Auto-Spend:       ${autoSpend && walletReady ? c.brightCyan(`ARMED (max ${spendMaxFlop} FLOP · 1 tx / ${spendIntervalHours}h · reserve ${minBalanceFlop} FLOP)`) : c.gray('disabled (pass --auto-spend to arm)')}`,
+        `Auto-Spend:       ${autoSpend && walletReady ? c.brightCyan(`ARMED (max ${spendMaxFlop} FLOP · 1 tx / ${spendIntervalHours}h · reserve ${minBalanceFlop} FLOP · maxFee ${maxFeeFlop} FLOP)`) : c.gray('disabled (pass --auto-spend to arm)')}`,
       ],
       { borderColor: c.cyan }
     )
@@ -1079,11 +1117,12 @@ export async function runAutopilot(lang = 'en', options = {}) {
     while (!stopped) {
       cycle += 1;
       const initialClaimState = keystoreAddress ? loadSavedClaimState(keystoreAddress) : null;
-      const [tn, gw, vouchers, balance] = await Promise.all([
+      const [tn, gw, vouchers, balance, feeInfo] = await Promise.all([
         fetchNetworkSnapshot('testnet'),
         probeGatewayStatus(),
         keystoreAddress ? probeAccountVouchers(keystoreAddress) : Promise.resolve(null),
         keystoreAddress ? fetchAccountBalance(keystoreAddress, 'testnet') : Promise.resolve(null),
+        fetchFeeMultiplier('testnet'),
       ]);
 
       // When waiting at gas reserve, poll faucet every 8m (vs 20m while flush) to capture +10 FLOP faster without hitting 429
@@ -1121,6 +1160,10 @@ export async function runAutopilot(lang = 'en', options = {}) {
         ? ` | BAL(free=${balance.freeFlop.toFixed(4)} nonce=${balance.nonce})`
         : '';
 
+      const feeSummary = feeInfo?.ok
+        ? ` | GAS(mult=${feeInfo.multiplier.toFixed(1)}x est=${feeInfo.estimatedGasFlop.toFixed(3)})`
+        : '';
+
       const voucherSummary = vouchers?.ok
         ? ` | VOUCHERS(agent=${(Number(BigInt(vouchers.agentUnits || '0')) / 1e18).toFixed(4)} fin=#${formatNum(vouchers.finalizedBlock)})`
         : '';
@@ -1129,7 +1172,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         ? `health=${health.statusCode}/${health.status} ready=${health.ready} indexer=${health.indexerOk === false ? health.indexerReason || 'down' : health.indexerOk} queue=${faucet.pendingGrants ?? '?'} dailyLeft=${faucet.dailyRemainingFlop ?? '?'}`
         : `skipped=${faucetProbeGate.reason}`;
 
-      console.log(`[${ts()}] [CYCLE #${cycle}] TESTNET(${tnSummary}) | GW(${gwSummary})${balSummary}${voucherSummary} | FAUCET(${faucetSummary})`);
+      console.log(`[${ts()}] [CYCLE #${cycle}] TESTNET(${tnSummary}) | GW(${gwSummary})${balSummary}${feeSummary}${voucherSummary} | FAUCET(${faucetSummary})`);
 
       // Alert loudly on runtime upgrade (possible scored activation block!)
       if (tn.ok && tn.specVersion !== null) {
@@ -1171,6 +1214,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
           targetCapFlop: rawCapFlop,
           freeFlop: balance?.ok ? balance.freeFlop : null,
           minBalanceFlop,
+          feeMultiplier: feeInfo?.ok ? feeInfo.multiplier : null,
+          maxFeeFlop,
           cachedFreeFlop: spendState?.lastKnownFreeFlop ?? null,
           cachedBalanceAt: spendState?.lastKnownBalanceAt ?? null,
         });
@@ -1299,6 +1344,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 prompt,
               });
               const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
+              const estGasUsed = feeInfo?.ok ? feeInfo.estimatedGasFlop : 0.055;
               saveSpendState(keystoreAddress, {
                 ...spent,
                 address: keystoreAddress,
@@ -1308,7 +1354,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 lastError: null,
                 ...(Number.isFinite(Number(prevEst))
                   ? {
-                      lastKnownFreeFlop: Math.max(0, Number(prevEst) - txCapFlop - 0.055),
+                      lastKnownFreeFlop: Math.max(0, Number(prevEst) - txCapFlop - estGasUsed),
                       lastKnownBalanceAt: balance?.ok ? new Date().toISOString() : spendState?.lastKnownBalanceAt || new Date().toISOString(),
                     }
                   : {}),
