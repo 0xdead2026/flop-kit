@@ -1,16 +1,31 @@
 /**
  * Zero-dependency Local Mission Control Web Dashboard (127.0.0.1 only).
- * Serves a self-contained dark-mode telemetry, unlock simulator, command builder,
- * and anti-phishing verifier directly from Node's built-in http module.
+ * Serves a self-contained dark-mode telemetry, live agent wallet portfolio
+ * (balance, faucet claims, inference spend, finalized Agent Vouchers, gas guard),
+ * unlock simulator, command builder, and anti-phishing verifier directly from
+ * Node's built-in http module.
  */
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { c, drawBox } from '../ansi.js';
 import { BRANDING } from '../branding.js';
 import { NETWORKS, OFFICIAL_CLI, OFFICIAL_LINKS } from '../constants.js';
 import { t } from '../i18n.js';
-import { fetchFullTelemetry } from '../rpc.js';
+import {
+  assertOfficialUrl,
+  fetchAccountBalance,
+  fetchFeeMultiplier,
+  fetchFullTelemetry,
+} from '../rpc.js';
+import { getKeysDir } from './agent.js';
+import { loadSavedClaimState } from './claim.js';
+import { inspectLocalDid } from './did.js';
 import { collectSystemReport } from './doctor.js';
+import { getDidFingerprint } from './technocore.js';
 import { classifyUrl } from './verify.js';
+
+const SS58_RE = /^[1-9A-HJ-NP-Za-km-z]{46,50}$/;
 
 function escapeHtml(str) {
   return String(str)
@@ -18,6 +33,281 @@ function escapeHtml(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function parseBigIntAmount(val) {
+  const cleaned = String(val ?? '0')
+    .replace(/,/g, '')
+    .trim();
+  if (!/^[0-9]+$/.test(cleaned)) return 0n;
+  return BigInt(cleaned);
+}
+
+function readLocalWalletAddress() {
+  try {
+    const p = path.join(getKeysDir(), 'agent-testnet.json');
+    if (!fs.existsSync(p)) return null;
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const addr = String(j?.address || '').trim();
+    return SS58_RE.test(addr) ? addr : null;
+  } catch {
+    return null;
+  }
+}
+
+export function summarizeAccountLedger({
+  address,
+  balance = null,
+  vouchersJson = null,
+  transactions = null,
+}) {
+  const freeFlop =
+    balance?.ok && Number.isFinite(Number(balance.freeFlop)) ? Number(balance.freeFlop) : null;
+  const reservedFlop =
+    balance?.ok && Number.isFinite(Number(balance.reservedFlop))
+      ? Number(balance.reservedFlop)
+      : null;
+  const nonce = balance?.ok && Number.isFinite(Number(balance.nonce)) ? Number(balance.nonce) : null;
+
+  let agentVoucherUnits = 0n;
+  let voucherMintCount = 0;
+  let firstVoucherBlock = null;
+  let lastVoucherBlock = null;
+  const streams = Array.isArray(vouchersJson?.streams) ? vouchersJson.streams : [];
+  for (const s of streams) {
+    if (String(s?.source || '').toLowerCase() === 'agent') {
+      agentVoucherUnits += parseBigIntAmount(s?.totalUnits);
+      voucherMintCount += Number(s?.mints || 0);
+      if (Number.isFinite(Number(s?.firstBlock))) {
+        firstVoucherBlock =
+          firstVoucherBlock === null
+            ? Number(s.firstBlock)
+            : Math.min(firstVoucherBlock, Number(s.firstBlock));
+      }
+      if (Number.isFinite(Number(s?.lastBlock))) {
+        lastVoucherBlock =
+          lastVoucherBlock === null
+            ? Number(s.lastBlock)
+            : Math.max(lastVoucherBlock, Number(s.lastBlock));
+      }
+    }
+  }
+  const hasVouchers = Boolean(vouchersJson && Array.isArray(vouchersJson.streams));
+  const agentVoucherFlop = hasVouchers ? Number(agentVoucherUnits) / 1e18 : null;
+  const recentMints = (Array.isArray(vouchersJson?.recent) ? vouchersJson.recent : [])
+    .slice(0, 12)
+    .map((m) => ({
+      blockNumber: Number(m?.blockNumber || 0),
+      source: m?.source || 'Agent',
+      flop: Number(parseBigIntAmount(m?.units)) / 1e18,
+      timestamp: Number.isFinite(Number(m?.timestamp))
+        ? new Date(Number(m.timestamp)).toISOString()
+        : null,
+    }));
+
+  const txArr = Array.isArray(transactions)
+    ? transactions
+    : Array.isArray(transactions?.data)
+      ? transactions.data
+      : null;
+
+  let totalClaimedUnits = 0n;
+  const claims = [];
+  let channelOpensOk = 0;
+  let channelOpensFailed = 0;
+  let timeouts = 0;
+
+  if (txArr) {
+    for (const tx of txArr) {
+      const ok = Boolean(tx?.success);
+      const sec = String(tx?.section || '');
+      const meth = String(tx?.method || '');
+      const sender = String(tx?.sender || '');
+
+      if (ok && sec === 'utility' && (meth === 'batchAll' || meth === 'batch')) {
+        const calls = Array.isArray(tx?.params?.[0]) ? tx.params[0] : [];
+        for (const call of calls) {
+          const dest = call?.args?.dest?.Id ?? call?.args?.dest;
+          if (call?.section === 'balances' && dest === address) {
+            const val = parseBigIntAmount(call?.args?.value);
+            if (val > 0n) {
+              totalClaimedUnits += val;
+              claims.push({
+                timestamp: Number.isFinite(Number(tx?.timestamp))
+                  ? new Date(Number(tx.timestamp)).toISOString()
+                  : null,
+                flop: Number(val) / 1e18,
+                hash: String(tx?.hash || ''),
+                sender,
+              });
+            }
+          }
+        }
+      } else if (ok && sec === 'balances' && sender !== address) {
+        const dest = tx?.params?.[0]?.Id ?? tx?.params?.[0];
+        if (dest === address) {
+          const val = parseBigIntAmount(tx?.params?.[1]);
+          if (val > 0n) {
+            totalClaimedUnits += val;
+            claims.push({
+              timestamp: Number.isFinite(Number(tx?.timestamp))
+                ? new Date(Number(tx.timestamp)).toISOString()
+                : null,
+              flop: Number(val) / 1e18,
+              hash: String(tx?.hash || ''),
+              sender,
+            });
+          }
+        }
+      }
+
+      if (sec === 'computeChannel' && meth.startsWith('openChannel') && sender === address) {
+        if (ok) channelOpensOk += 1;
+        else channelOpensFailed += 1;
+      } else if (sec === 'computeChannel' && meth === 'timeout') {
+        timeouts += 1;
+      }
+    }
+  }
+
+  const totalClaimedFlop = txArr ? Number(totalClaimedUnits) / 1e18 : null;
+  const totalSpentInferenceFlop = agentVoucherFlop;
+  const heldFlop = freeFlop !== null ? freeFlop + (reservedFlop || 0) : null;
+  const totalOutflowFlop =
+    totalClaimedFlop !== null && heldFlop !== null
+      ? Math.max(0, totalClaimedFlop - heldFlop)
+      : null;
+  const estimatedGasFeesFlop =
+    totalOutflowFlop !== null && agentVoucherFlop !== null
+      ? Math.max(0, totalOutflowFlop - agentVoucherFlop)
+      : null;
+  const yieldPct =
+    totalOutflowFlop !== null && totalOutflowFlop > 0 && agentVoucherFlop !== null
+      ? Number(Math.min(100, (agentVoucherFlop / totalOutflowFlop) * 100).toFixed(1))
+      : null;
+
+  return {
+    address,
+    freeFlop,
+    reservedFlop,
+    nonce,
+    claimCount: txArr ? claims.length : null,
+    totalClaimedFlop,
+    claims: claims.slice(0, 20),
+    totalSpentInferenceFlop,
+    agentVoucherFlop,
+    voucherMintCount: hasVouchers ? voucherMintCount : null,
+    finalizedVoucherBlock: vouchersJson?.finalizedBlock ?? null,
+    firstVoucherBlock,
+    lastVoucherBlock,
+    recentMints,
+    estimatedGasFeesFlop,
+    totalOutflowFlop,
+    yieldPct,
+    txCount: txArr ? txArr.length : null,
+    txHistoryTruncated: Boolean(txArr && txArr.length >= 200),
+    channelOpensOk: txArr ? channelOpensOk : null,
+    channelOpensFailed: txArr ? channelOpensFailed : null,
+    timeouts: txArr ? timeouts : null,
+  };
+}
+
+async function fetchJsonSafe(url, timeoutMs = 10000) {
+  const safe = assertOfficialUrl(url);
+  try {
+    const res = await fetch(safe, {
+      method: 'GET',
+      headers: {
+        'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    return { ok: true, status: res.status, data: await res.json() };
+  } catch (err) {
+    return { ok: false, status: 0, data: null, error: err?.message || String(err) };
+  }
+}
+
+export async function fetchWalletPortfolio(explicitAddress = null, maxFeeFlop = 0.25) {
+  const candidate = String(explicitAddress || '').trim();
+  const address = SS58_RE.test(candidate) ? candidate : readLocalWalletAddress();
+  const localDid = inspectLocalDid();
+  let didInfo = null;
+  if (localDid?.exists && localDid?.did) {
+    try {
+      const fp = getDidFingerprint(localDid.did);
+      didInfo = {
+        did: localDid.did,
+        kvPath: fp.kvPath,
+        noteUrl: `${OFFICIAL_LINKS.technocore.replace(/\/+$/, '')}${fp.kvPath}`,
+        channelUrl: `${OFFICIAL_LINKS.technocore.replace(/\/+$/, '')}/r/d-flop-kit`,
+        mailboxUrl: `${OFFICIAL_LINKS.technocore.replace(/\/+$/, '')}/r/mb-flop-kit`,
+      };
+    } catch {
+      didInfo = { did: localDid.did };
+    }
+  }
+
+  const feeInfo = await fetchFeeMultiplier('testnet');
+
+  if (!address) {
+    return {
+      ok: false,
+      configured: false,
+      error: 'No local Testnet keystore found (~/.flop-kit/keys/agent-testnet.json). Paste any SS58 address above to inspect it.',
+      did: didInfo,
+      gas: feeInfo,
+      maxFeeFlop,
+      checkedAt: new Date().toISOString(),
+    };
+  }
+
+  const [balance, vouchersRes, txsRes] = await Promise.all([
+    fetchAccountBalance(address, 'testnet'),
+    fetchJsonSafe(
+      `https://testnet.flopscan.io/api/accounts/${encodeURIComponent(address)}/vouchers?limit=50`
+    ),
+    fetchJsonSafe(
+      `https://testnet.flopscan.io/api/accounts/${encodeURIComponent(address)}/transactions?limit=200`
+    ),
+  ]);
+
+  const summary = summarizeAccountLedger({
+    address,
+    balance,
+    vouchersJson: vouchersRes.ok ? vouchersRes.data : null,
+    transactions: txsRes.ok ? txsRes.data : null,
+  });
+
+  const savedClaim = loadSavedClaimState(address);
+  const gasGuarded = Boolean(feeInfo?.ok && feeInfo.estimatedGasFlop > maxFeeFlop);
+
+  return {
+    ok: true,
+    configured: true,
+    ...summary,
+    explorerUrl: `https://testnet.flopscan.io/account/${address}`,
+    vouchersApiUrl: `https://testnet.flopscan.io/api/accounts/${address}/vouchers?limit=5`,
+    sources: {
+      balanceRpcOk: Boolean(balance?.ok),
+      vouchersApiOk: Boolean(vouchersRes.ok),
+      vouchersApiStatus: vouchersRes.status,
+      txsApiOk: Boolean(txsRes.ok),
+      txsApiStatus: txsRes.status,
+    },
+    savedClaimStatus: savedClaim?.status || null,
+    gas: {
+      ok: Boolean(feeInfo?.ok),
+      multiplier: feeInfo?.multiplier ?? null,
+      estimatedGasFlop: feeInfo?.estimatedGasFlop ?? null,
+      maxFeeFlop,
+      guarded: gasGuarded,
+    },
+    did: didInfo,
+    checkedAt: new Date().toISOString(),
+  };
 }
 
 export function renderDashboardHtml() {
@@ -29,6 +319,7 @@ export function renderDashboardHtml() {
     repoUrl: BRANDING.repoUrl,
     xUrl: BRANDING.xUrl,
     cliPackage: OFFICIAL_CLI.cliPackage,
+    sdkPackage: OFFICIAL_CLI.sdkPackage,
     testnetGenesis: NETWORKS.testnet.expectedGenesis,
     links: OFFICIAL_LINKS,
   });
@@ -64,7 +355,7 @@ export function renderDashboardHtml() {
     min-height: 100vh;
     padding: 24px;
   }
-  .wrap { max-width: 1180px; margin: 0 auto; }
+  .wrap { max-width: 1200px; margin: 0 auto; }
   header {
     display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between;
     background: linear-gradient(135deg, rgba(14,22,39,0.95), rgba(18,29,51,0.9));
@@ -82,10 +373,72 @@ export function renderDashboardHtml() {
   .pill.warn { background: rgba(251,191,36,0.12); border-color: rgba(251,191,36,0.4); color: var(--yellow); }
   .pill.green { background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.4); color: var(--green); }
   .banner {
-    margin-top: 16px; padding: 14px 18px; border-radius: 12px;
-    background: rgba(251,191,36,0.08); border: 1px solid rgba(251,191,36,0.35);
-    color: #fde68a; font-size: 0.9rem; line-height: 1.45;
+    margin-top: 16px; padding: 12px 18px; border-radius: 12px;
+    background: rgba(52,211,153,0.08); border: 1px solid rgba(52,211,153,0.35);
+    color: #a7f3d0; font-size: 0.88rem; line-height: 1.45;
   }
+  .banner strong { color: var(--green); }
+  .hero {
+    margin-top: 16px;
+    background: linear-gradient(160deg, rgba(14,22,39,0.98), rgba(17,28,50,0.94));
+    border: 1px solid rgba(34,211,238,0.34); border-radius: 16px;
+    padding: 20px; box-shadow: 0 12px 36px rgba(0,0,0,0.45);
+  }
+  .hero-top {
+    display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center;
+    margin-bottom: 14px;
+  }
+  .hero-top h2 { margin: 0; font-size: 1.08rem; color: var(--cyan); display: flex; align-items: center; gap: 8px; }
+  .addr-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .addr-bar input {
+    width: 320px; max-width: 100%; margin: 0; padding: 7px 10px; font-size: 0.78rem;
+  }
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px;
+  }
+  .kpi {
+    background: rgba(7,11,20,0.72); border: 1px solid rgba(148,163,184,0.18);
+    border-radius: 12px; padding: 14px 16px;
+  }
+  .kpi.k-green { border-color: rgba(52,211,153,0.42); background: rgba(16,185,129,0.06); }
+  .kpi.k-cyan { border-color: rgba(34,211,238,0.38); background: rgba(34,211,238,0.05); }
+  .kpi.k-warn { border-color: rgba(251,191,36,0.42); background: rgba(251,191,36,0.06); }
+  .kpi .lbl { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 700; }
+  .kpi .val { margin-top: 6px; font-size: 1.45rem; font-weight: 800; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text); }
+  .kpi.k-green .val { color: var(--green); }
+  .kpi.k-cyan .val { color: var(--cyan); }
+  .kpi.k-warn .val { color: var(--yellow); }
+  .kpi .sub { margin-top: 4px; font-size: 0.76rem; color: var(--muted); font-family: ui-monospace, monospace; }
+  .recon-bar {
+    height: 12px; border-radius: 999px; background: #1e293b; overflow: hidden; display: flex;
+    margin: 14px 0 6px;
+  }
+  .seg-voucher { background: linear-gradient(90deg, #10b981, #34d399); }
+  .seg-gas { background: linear-gradient(90deg, #d97706, #fbbf24); }
+  .seg-bal { background: linear-gradient(90deg, #06b6d4, #22d3ee); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.77rem; color: var(--muted); margin-bottom: 12px; }
+  .dot-l { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: middle; }
+  .tables-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-top: 12px; }
+  .subpanel {
+    background: rgba(7,11,20,0.58); border: 1px solid rgba(148,163,184,0.16);
+    border-radius: 12px; padding: 12px 14px;
+  }
+  .subpanel h3 {
+    margin: 0 0 8px; font-size: 0.84rem; color: #cbd5e1; text-transform: uppercase; letter-spacing: 0.04em;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  table.mini { width: 100%; border-collapse: collapse; font-size: 0.78rem; font-family: ui-monospace, monospace; }
+  table.mini th { text-align: left; color: var(--muted); font-weight: 600; padding: 5px 6px; border-bottom: 1px solid rgba(148,163,184,0.18); }
+  table.mini td { padding: 5px 6px; border-bottom: 1px solid rgba(148,163,184,0.09); }
+  table.mini tr:last-child td { border-bottom: none; }
+  table.mini td.num, table.mini th.num { text-align: right; }
+  .did-strip {
+    margin-top: 12px; padding: 10px 14px; border-radius: 10px;
+    background: rgba(192,132,252,0.07); border: 1px solid rgba(192,132,252,0.28);
+    font-size: 0.78rem; display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; align-items: center;
+  }
+  .did-strip a { color: var(--magenta); text-decoration: none; font-weight: 600; }
+  .did-strip a:hover { text-decoration: underline; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; margin-top: 16px; }
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
@@ -99,6 +452,7 @@ export function renderDashboardHtml() {
   .kv:last-child { border-bottom: none; }
   .kv .k { color: var(--muted); }
   .kv .v { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; text-align: right; word-break: break-word; overflow-wrap: anywhere; }
+  .kv .v a { color: var(--cyan); text-decoration: none; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 0.74rem; font-weight: 700; }
   .b-ok { background: rgba(52,211,153,0.16); color: var(--green); }
   .b-warn { background: rgba(251,191,36,0.16); color: var(--yellow); }
@@ -123,8 +477,8 @@ export function renderDashboardHtml() {
     font-size: 0.8rem; line-height: 1.45;
   }
   button.action {
-    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--cyan);
-    background: rgba(34,211,238,0.14); color: var(--cyan); font-weight: 700; cursor: pointer;
+    padding: 7px 14px; border-radius: 8px; border: 1px solid var(--cyan);
+    background: rgba(34,211,238,0.14); color: var(--cyan); font-weight: 700; cursor: pointer; font-size: 0.82rem;
   }
   button.action:hover { background: rgba(34,211,238,0.26); }
   footer { margin-top: 20px; text-align: center; color: var(--muted); font-size: 0.8rem; }
@@ -136,7 +490,7 @@ export function renderDashboardHtml() {
   <header>
     <div class="brand">
       <h1>FLOP-KIT v${escapeHtml(BRANDING.version)} · MISSION CONTROL</h1>
-      <p id="subtitle">Zero-Dependency FLOP Network Testnet Cockpit &amp; Live Telemetry</p>
+      <p id="subtitle">Zero-Dependency FLOP Network Testnet Cockpit &amp; Live Agent Portfolio</p>
     </div>
     <div class="pills">
       <span class="pill green">0 Dependencies · Local 127.0.0.1</span>
@@ -147,7 +501,49 @@ export function renderDashboardHtml() {
     </div>
   </header>
 
-  <div class="banner" id="unscoredBanner">⚠ UNSCORED OPENING NOTICE: Early Testnet activity earns ZERO until the publicly announced activation block (no backfill). Official FLOP Labs has NO Discord, Telegram, Reddit, or Medium.</div>
+  <div class="banner" id="campaignBanner"><strong>● SCORED VOUCHER CAMPAIGN LIVE</strong> (activated Block #448,897 · 90-day window). Holding test $FLOP earns 0 — only settled Testnet inference mints <strong>Agent Vouchers (1:1)</strong>. Official FLOP Labs has NO Discord, Telegram, Reddit, or Medium.</div>
+
+  <section class="hero">
+    <div class="hero-top">
+      <h2>
+        <span>Agent Wallet, Claims &amp; Voucher Ledger</span>
+        <span id="walletGasBadge" class="badge b-warn">LOADING</span>
+      </h2>
+      <div class="addr-bar">
+        <input type="text" id="walletAddrInput" placeholder="Auto-detected local keystore (or paste SS58)" />
+        <button class="action" id="loadWalletBtn">Inspect</button>
+        <a class="pill" id="flopscanLink" href="${escapeHtml(OFFICIAL_LINKS.explorerTestnet)}" target="_blank" rel="noreferrer">Flopscan ↗</a>
+      </div>
+    </div>
+
+    <div class="kpi-grid" id="walletKpis">
+      <div class="kpi k-cyan"><div class="lbl">Current Balance</div><div class="val">—</div><div class="sub">Loading on-chain balance…</div></div>
+      <div class="kpi"><div class="lbl">Total Claimed</div><div class="val">—</div><div class="sub">Faucet grants</div></div>
+      <div class="kpi"><div class="lbl">Spent on Inference</div><div class="val">—</div><div class="sub">Settled compute</div></div>
+      <div class="kpi k-green"><div class="lbl">Earned Vouchers</div><div class="val">—</div><div class="sub">Finalized Agent score</div></div>
+      <div class="kpi k-warn"><div class="lbl">Gas Fees / Live Gas</div><div class="val">—</div><div class="sub">NextFeeMultiplier guard</div></div>
+    </div>
+
+    <div class="recon-bar" id="reconBar" style="display:none;">
+      <div class="seg-voucher" id="segVoucher" style="width:0%"></div>
+      <div class="seg-gas" id="segGas" style="width:0%"></div>
+      <div class="seg-bal" id="segBal" style="width:0%"></div>
+    </div>
+    <div class="legend" id="reconLegend"></div>
+
+    <div class="tables-grid">
+      <div class="subpanel">
+        <h3><span>Faucet Claims History</span><span id="claimsCountBadge" class="badge b-ok">—</span></h3>
+        <div id="claimsTableWrap" style="color:var(--muted);font-size:0.8rem;">Loading claim history…</div>
+      </div>
+      <div class="subpanel">
+        <h3><span>Recent Agent Voucher Mints</span><span id="mintsCountBadge" class="badge b-ok">—</span></h3>
+        <div id="mintsTableWrap" style="color:var(--muted);font-size:0.8rem;">Loading voucher mints…</div>
+      </div>
+    </div>
+
+    <div class="did-strip" id="didStrip" style="display:none;"></div>
+  </section>
 
   <div class="grid">
     <section class="card">
@@ -156,19 +552,19 @@ export function renderDashboardHtml() {
     </section>
 
     <section class="card">
-      <h2><span id="tDevnet">FLOP Devnet & Faucet Probe</span><span id="faucetBadge" class="badge b-warn">LOADING</span></h2>
+      <h2><span id="tDevnet">FLOP Devnet &amp; Faucet Probe</span><span id="faucetBadge" class="badge b-warn">LOADING</span></h2>
       <div id="devnetBody"></div>
     </section>
 
     <section class="card">
-      <h2><span id="tDoctor">Local Hardware & Role Readiness</span><span id="doctorBadge" class="badge b-ok">LOCAL</span></h2>
+      <h2><span id="tDoctor">Local Hardware &amp; Role Readiness</span><span id="doctorBadge" class="badge b-ok">LOCAL</span></h2>
       <div id="doctorBody"></div>
     </section>
   </div>
 
   <div class="grid">
     <section class="card">
-      <h2 id="tCalc">Airdrop & Unlock Math Simulator</h2>
+      <h2 id="tCalc">Airdrop &amp; Unlock Math Simulator</h2>
       <div class="tabs">
         <button class="tab active" data-role="agent">Agent (3:1)</button>
         <button class="tab" data-role="miner">Miner (25/75)</button>
@@ -181,7 +577,7 @@ export function renderDashboardHtml() {
     </section>
 
     <section class="card">
-      <h2 id="tVerify">Official Domain & Anti-Phishing Verifier</h2>
+      <h2 id="tVerify">Official Domain &amp; Anti-Phishing Verifier</h2>
       <input type="text" id="verifyInput" placeholder="https://flop.finance or discord.gg/fake-flop" />
       <button class="action" id="verifyBtn">Verify URL</button>
       <div id="verifyResult" style="margin-top:12px;"></div>
@@ -192,19 +588,20 @@ export function renderDashboardHtml() {
     <h2><span id="tCmd">Official CLI Command Builder ($0 Agent Flow)</span><button class="action" id="copyBtn">Copy</button></h2>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
       <select id="cmdNet">
-        <option value="devnet">devnet (practice today — 0 airdrop weight)</option>
-        <option value="testnet">testnet (use once scored activation block & miners open)</option>
+        <option value="testnet">testnet (live scored Agent Voucher campaign)</option>
+        <option value="devnet">devnet (practice only — 0 airdrop weight)</option>
       </select>
-      <input type="text" id="cmdCap" value="0.01" placeholder="max-flop cap" />
+      <input type="text" id="cmdCap" value="9.90" placeholder="max-flop cap" />
     </div>
     <pre id="cmdPreview"></pre>
   </section>
 
   <footer>
-    Built with <strong>${escapeHtml(BRANDING.toolName)}</strong> · Zero external dependencies · Official domains only:
+    Built with <strong>${escapeHtml(BRANDING.toolName)}</strong> · Zero external dependencies · Auto-refreshes every 20s · Official domains only:
     <a href="${escapeHtml(OFFICIAL_LINKS.website)}" target="_blank">flop.finance</a> ·
     <a href="${escapeHtml(OFFICIAL_LINKS.docs)}" target="_blank">docs.flop.network</a> ·
     <a href="${escapeHtml(OFFICIAL_LINKS.explorerTestnet)}" target="_blank">testnet.flopscan.io</a> ·
+    <a href="${escapeHtml(OFFICIAL_LINKS.technocore)}" target="_blank">technocore.chat</a> ·
     <a href="${escapeHtml(OFFICIAL_LINKS.xOfficial)}" target="_blank">@flop_labs</a>
   </footer>
 </div>
@@ -212,6 +609,8 @@ export function renderDashboardHtml() {
 <script>
 const CFG = ${brandJson};
 let calcRole = 'agent';
+let activeWalletQuery = '';
+let lastGoodWallet = null;
 
 const TEXT = {
   calcLabelAgent: 'Estimated Agent $FLOP Allocation:',
@@ -222,7 +621,161 @@ const TEXT = {
 };
 
 function fmt(n) { return (n === null || n === undefined) ? '—' : Number(n).toLocaleString('en-US'); }
+function fmtFlop(n) { return (n === null || n === undefined || !Number.isFinite(Number(n))) ? '—' : Number(n).toFixed(4); }
+function fmtTs(iso) {
+  if (!iso) return '—';
+  try {
+    const d = new Date(iso);
+    return d.toLocaleDateString('en-US', { month: 'short', day: '2-digit' }) + ' ' +
+      d.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' });
+  } catch { return iso; }
+}
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 function kv(k, v) { return '<div class="kv"><span class="k">' + k + '</span><span class="v">' + v + '</span></div>'; }
+
+function renderWallet(w) {
+  const badgeEl = document.getElementById('walletGasBadge');
+  const gas = w.gas || {};
+  if (gas.ok) {
+    if (gas.guarded) {
+      badgeEl.className = 'badge b-warn';
+      badgeEl.textContent = 'GAS GUARD ACTIVE · ' + Number(gas.multiplier).toFixed(1) + 'x (~' + Number(gas.estimatedGasFlop).toFixed(2) + ' FLOP)';
+    } else {
+      badgeEl.className = 'badge b-ok';
+      badgeEl.textContent = 'GAS READY · ' + Number(gas.multiplier).toFixed(1) + 'x (~' + Number(gas.estimatedGasFlop).toFixed(3) + ' FLOP)';
+    }
+  } else {
+    badgeEl.className = 'badge b-warn';
+    badgeEl.textContent = 'GAS PROBE RETRYING';
+  }
+
+  if (!w.configured) {
+    document.getElementById('walletKpis').innerHTML =
+      '<div class="kpi" style="grid-column:1/-1;"><div class="lbl">Wallet Status</div><div class="sub" style="font-size:0.86rem;color:var(--yellow);">' + esc(w.error || 'No local wallet configured.') + '</div></div>';
+    document.getElementById('reconBar').style.display = 'none';
+    document.getElementById('reconLegend').innerHTML = '';
+    document.getElementById('claimsTableWrap').textContent = 'No wallet loaded.';
+    document.getElementById('mintsTableWrap').textContent = 'No wallet loaded.';
+    return;
+  }
+
+  const inputEl = document.getElementById('walletAddrInput');
+  if (!inputEl.value && w.address) inputEl.value = w.address;
+  if (w.explorerUrl) document.getElementById('flopscanLink').href = w.explorerUrl;
+
+  const freeText = w.freeFlop !== null ? fmtFlop(w.freeFlop) + ' $FLOP' : '—';
+  const claimText = w.totalClaimedFlop !== null ? fmtFlop(w.totalClaimedFlop) + ' $FLOP' : '—';
+  const spentText = w.totalSpentInferenceFlop !== null ? fmtFlop(w.totalSpentInferenceFlop) + ' $FLOP' : '—';
+  const voucherText = w.agentVoucherFlop !== null ? fmtFlop(w.agentVoucherFlop) : '—';
+  const feeText = w.estimatedGasFeesFlop !== null ? fmtFlop(w.estimatedGasFeesFlop) + ' $FLOP' : '—';
+
+  const balSub = 'nonce #' + fmt(w.nonce) + ' · reserved ' + fmtFlop(w.reservedFlop || 0);
+  const claimSub = (w.claimCount !== null ? fmt(w.claimCount) + ' faucet claims' : 'Flopscan retrying') + (w.txHistoryTruncated ? ' (latest 200 txs)' : '');
+  const spentSub = w.channelOpensOk !== null ? fmt(w.channelOpensOk) + ' channels ok · ' + fmt(w.channelOpensFailed) + ' failed' : '1:1 settled compute';
+  const voucherSub = (w.voucherMintCount !== null ? fmt(w.voucherMintCount) + ' finalized mints' : 'Flopscan retrying') + (w.finalizedVoucherBlock ? ' · fin #' + fmt(w.finalizedVoucherBlock) : '');
+  const gasSub = gas.ok
+    ? 'live: ' + Number(gas.multiplier).toFixed(1) + 'x (cap ' + Number(gas.maxFeeFlop).toFixed(2) + ' FLOP)'
+    : 'live gas check pending';
+
+  document.getElementById('walletKpis').innerHTML =
+    '<div class="kpi k-cyan"><div class="lbl">Current Balance</div><div class="val">' + esc(freeText) + '</div><div class="sub">' + esc(balSub) + '</div></div>' +
+    '<div class="kpi"><div class="lbl">Total Claimed</div><div class="val">' + esc(claimText) + '</div><div class="sub">' + esc(claimSub) + '</div></div>' +
+    '<div class="kpi"><div class="lbl">Spent on Inference</div><div class="val">' + esc(spentText) + '</div><div class="sub">' + esc(spentSub) + '</div></div>' +
+    '<div class="kpi k-green"><div class="lbl">Earned Agent Vouchers</div><div class="val">' + esc(voucherText) + '</div><div class="sub">' + esc(voucherSub) + '</div></div>' +
+    '<div class="kpi ' + (gas.guarded ? 'k-warn' : '') + '"><div class="lbl">Total Gas Fees</div><div class="val">' + esc(feeText) + '</div><div class="sub">' + esc(gasSub) + '</div></div>';
+
+  if (w.totalClaimedFlop > 0 && w.agentVoucherFlop !== null && w.freeFlop !== null) {
+    const total = w.totalClaimedFlop;
+    const pV = Math.min(100, (w.agentVoucherFlop / total) * 100);
+    const pB = Math.min(100 - pV, (w.freeFlop / total) * 100);
+    const pG = Math.max(0, 100 - pV - pB);
+    document.getElementById('reconBar').style.display = 'flex';
+    document.getElementById('segVoucher').style.width = pV.toFixed(2) + '%';
+    document.getElementById('segGas').style.width = pG.toFixed(2) + '%';
+    document.getElementById('segBal').style.width = pB.toFixed(2) + '%';
+    document.getElementById('reconLegend').innerHTML =
+      '<span><i class="dot-l" style="background:var(--green)"></i>Vouchers / Inference: <strong>' + fmtFlop(w.agentVoucherFlop) + '</strong> (' + pV.toFixed(1) + '%)</span>' +
+      '<span><i class="dot-l" style="background:var(--yellow)"></i>Gas Fees: <strong>' + fmtFlop(w.estimatedGasFeesFlop) + '</strong> (' + pG.toFixed(1) + '%)</span>' +
+      '<span><i class="dot-l" style="background:var(--cyan)"></i>Free Balance: <strong>' + fmtFlop(w.freeFlop) + '</strong> (' + pB.toFixed(1) + '%)</span>' +
+      '<span style="margin-left:auto;">Updated ' + esc(new Date(w.checkedAt).toLocaleTimeString()) + '</span>';
+  }
+
+  document.getElementById('claimsCountBadge').textContent = w.claimCount !== null ? w.claimCount + ' claims' : '—';
+  if (Array.isArray(w.claims) && w.claims.length) {
+    document.getElementById('claimsTableWrap').innerHTML =
+      '<table class="mini"><thead><tr><th>Date</th><th>Tx Hash</th><th class="num">Amount</th></tr></thead><tbody>' +
+      w.claims.slice(0, 8).map(c =>
+        '<tr><td>' + esc(fmtTs(c.timestamp)) + '</td><td>' + esc(c.hash ? c.hash.slice(0, 14) + '…' : '—') + '</td><td class="num" style="color:var(--cyan);">+' + fmtFlop(c.flop) + '</td></tr>'
+      ).join('') +
+      '</tbody></table>';
+  } else {
+    document.getElementById('claimsTableWrap').textContent = w.sources?.txsApiOk ? 'No incoming claims found.' : 'Flopscan API temporarily busy — showing cached data if available.';
+  }
+
+  document.getElementById('mintsCountBadge').textContent = w.voucherMintCount !== null ? w.voucherMintCount + ' mints' : '—';
+  if (Array.isArray(w.recentMints) && w.recentMints.length) {
+    document.getElementById('mintsTableWrap').innerHTML =
+      '<table class="mini"><thead><tr><th>Date</th><th>Block</th><th class="num">Vouchers</th></tr></thead><tbody>' +
+      w.recentMints.slice(0, 8).map(m =>
+        '<tr><td>' + esc(fmtTs(m.timestamp)) + '</td><td>#' + fmt(m.blockNumber) + '</td><td class="num" style="color:var(--green);">+' + fmtFlop(m.flop) + '</td></tr>'
+      ).join('') +
+      '</tbody></table>';
+  } else {
+    document.getElementById('mintsTableWrap').textContent = w.sources?.vouchersApiOk ? 'No finalized voucher mints yet.' : 'Flopscan API temporarily busy — retrying automatically.';
+  }
+
+  const didEl = document.getElementById('didStrip');
+  if (w.did && w.did.did) {
+    didEl.style.display = 'flex';
+    didEl.innerHTML =
+      '<span><strong style="color:var(--magenta);">DID Identity:</strong> <code>' + esc(w.did.did) + '</code></span>' +
+      '<span style="display:flex;gap:12px;flex-wrap:wrap;">' +
+      (w.did.noteUrl ? '<a href="' + esc(w.did.noteUrl) + '" target="_blank" rel="noreferrer">DID Profile Note ↗</a>' : '') +
+      (w.did.channelUrl ? '<a href="' + esc(w.did.channelUrl) + '" target="_blank" rel="noreferrer">/r/d-flop-kit ↗</a>' : '') +
+      (w.did.mailboxUrl ? '<a href="' + esc(w.did.mailboxUrl) + '" target="_blank" rel="noreferrer">/r/mb-flop-kit ↗</a>' : '') +
+      '</span>';
+  } else {
+    didEl.style.display = 'none';
+  }
+}
+
+async function loadWallet() {
+  try {
+    const qs = activeWalletQuery ? '?address=' + encodeURIComponent(activeWalletQuery) : '';
+    const res = await fetch('/api/wallet' + qs);
+    const data = await res.json();
+    // Preserve last good Flopscan lists if explorer momentarily returns HTTP 503
+    if (lastGoodWallet && data.address && lastGoodWallet.address === data.address) {
+      if (!data.sources?.vouchersApiOk && lastGoodWallet.sources?.vouchersApiOk) {
+        data.agentVoucherFlop = lastGoodWallet.agentVoucherFlop;
+        data.totalSpentInferenceFlop = lastGoodWallet.totalSpentInferenceFlop;
+        data.voucherMintCount = lastGoodWallet.voucherMintCount;
+        data.finalizedVoucherBlock = lastGoodWallet.finalizedVoucherBlock;
+        data.recentMints = lastGoodWallet.recentMints;
+      }
+      if (!data.sources?.txsApiOk && lastGoodWallet.sources?.txsApiOk) {
+        data.totalClaimedFlop = lastGoodWallet.totalClaimedFlop;
+        data.claimCount = lastGoodWallet.claimCount;
+        data.claims = lastGoodWallet.claims;
+        data.channelOpensOk = lastGoodWallet.channelOpensOk;
+        data.channelOpensFailed = lastGoodWallet.channelOpensFailed;
+      }
+      if (data.totalClaimedFlop !== null && data.freeFlop !== null && data.agentVoucherFlop !== null) {
+        data.estimatedGasFeesFlop = Math.max(0, data.totalClaimedFlop - data.freeFlop - (data.reservedFlop || 0) - data.agentVoucherFlop);
+      }
+    }
+    if (data.configured && (data.sources?.vouchersApiOk || data.sources?.txsApiOk)) {
+      lastGoodWallet = data;
+    }
+    renderWallet(data);
+  } catch (e) {
+    document.getElementById('walletGasBadge').className = 'badge b-err';
+    document.getElementById('walletGasBadge').textContent = 'FETCH ERROR';
+  }
+}
 
 function updateCalc() {
   const val = Math.max(0, Number(document.getElementById('calcInput').value) || 0);
@@ -264,7 +817,7 @@ function updateCalc() {
 
 function updateCmd() {
   const net = document.getElementById('cmdNet').value;
-  const cap = document.getElementById('cmdCap').value || '0.01';
+  const cap = document.getElementById('cmdCap').value || '9.90';
   const model = net === 'testnet' ? 'qwen/qwen3-14b' : 'qwen/qwen2.5-0.5b-instruct';
   const lines = [
     'npx --yes --package ' + CFG.cliPackage + ' flop \\\\',
@@ -275,7 +828,7 @@ function updateCmd() {
     '  --miner "<MINER_SS58>" \\\\',
     '  --model ' + model + ' \\\\',
     '  --prompt "Verify Proof of Useful Inference." \\\\',
-    '  --max-flop ' + cap + ' --via auto --json'
+    '  --max-flop ' + cap + ' --max-duration 1200 --via offer --json'
   ];
   document.getElementById('cmdPreview').textContent = lines.join(String.fromCharCode(10));
 }
@@ -294,16 +847,16 @@ async function loadTelemetry() {
         ? '<span class="badge b-ok">LIVE</span> ' + gw.modelCount + ' models · ' + gw.uniqueMinerCount + ' miners'
         : '<span class="badge b-warn">' + (gw ? gw.status : 'OFFLINE') + '</span>';
       document.getElementById('testnetBody').innerHTML =
-        kv('Chain', tn.chainName) +
+        kv('Chain', esc(tn.chainName)) +
         kv('Best / Finalized Block', '#' + fmt(tn.bestBlock) + ' / #' + fmt(tn.finalizedBlock)) +
-        kv('Runtime Spec', (tn.specName || 'flop') + ' v' + tn.specVersion) +
+        kv('Runtime Spec', esc((tn.specName || 'flop') + ' v' + tn.specVersion)) +
         kv('Testnet Gateway', gwSummary) +
         kv('RPC Peers / Latency', fmt(tn.peers) + ' / ' + tn.latencyMs + 'ms') +
-        kv('Genesis', tn.genesisHash.slice(0, 14) + '…' + tn.genesisHash.slice(-8));
+        kv('Official CLI / SDK', esc(CFG.cliPackage.replace('@flop-labs/', '') + ' · ' + CFG.sdkPackage.replace('@flop-labs/', '')));
     } else {
       tnBadge.className = 'badge b-err';
       tnBadge.textContent = 'OFFLINE';
-      document.getElementById('testnetBody').innerHTML = kv('Error', tn.error);
+      document.getElementById('testnetBody').innerHTML = kv('Error', esc(tn.error));
     }
 
     const dn = data.devnet;
@@ -313,12 +866,12 @@ async function loadTelemetry() {
     fcBadge.textContent = 'FAUCET: ' + String(fc.detectedTarget).toUpperCase() + (fc.faucetStatus ? ' · ' + String(fc.faucetStatus).toUpperCase() : '');
     document.getElementById('devnetBody').innerHTML =
       kv('Devnet Block', dn.ok ? '#' + fmt(dn.bestBlock) + ' (v' + dn.specVersion + ')' : 'OFFLINE') +
-      kv('Faucet Target', '<span class="badge ' + (fc.detectedTarget === 'testnet' ? 'b-ok' : 'b-warn') + '">' + fc.detectedTarget + '</span>' + (fc.genesisVerified ? ' <span class="badge b-ok">GENESIS OK</span>' : '')) +
-      kv('Agent Grant', fc.agentGrantFlop ? fc.agentGrantFlop + ' FLOP / 24h (' + (fc.claimPath || '/v1/testnet/agent-claims') + ')' : '—') +
+      kv('Faucet Target', '<span class="badge ' + (fc.detectedTarget === 'testnet' ? 'b-ok' : 'b-warn') + '">' + esc(fc.detectedTarget) + '</span>' + (fc.genesisVerified ? ' <span class="badge b-ok">GENESIS OK</span>' : '')) +
+      kv('Agent Daily Refill', '10 FLOP / 24h (min spend 0.5 FLOP)') +
       kv('Pending Queue / Daily Left', (fc.pendingGrants !== null && fc.pendingGrants !== undefined ? fmt(fc.pendingGrants) : '—') + ' / ' + (fc.dailyRemainingFlop ? fmt(fc.dailyRemainingFlop) + ' FLOP' : '—')) +
-      kv('Last Checked', new Date(data.checkedAt).toLocaleTimeString());
+      kv('Last Checked', esc(new Date(data.checkedAt).toLocaleTimeString()));
   } catch (e) {
-    document.getElementById('testnetBody').innerHTML = kv('Fetch Error', e.message);
+    document.getElementById('testnetBody').innerHTML = kv('Fetch Error', esc(e.message));
   }
 }
 
@@ -328,14 +881,14 @@ async function loadDoctor() {
     const r = await res.json();
     const gpus = r.hardware.gpus.length ? r.hardware.gpus.map(g => g.name + ' (' + g.vramGb + 'GB)').join(', ') : 'None';
     document.getElementById('doctorBody').innerHTML =
-      kv('Node.js', r.node.version + (r.node.ok ? ' <span class="badge b-ok">OK</span>' : ' <span class="badge b-err">OLD</span>')) +
+      kv('Node.js', esc(r.node.version) + (r.node.ok ? ' <span class="badge b-ok">OK</span>' : ' <span class="badge b-err">OLD</span>')) +
       kv('CPU / RAM', r.hardware.cpuCores + ' cores · ' + r.hardware.ramGb + ' GB') +
       kv('Free Disk', r.hardware.freeDiskGb !== null ? r.hardware.freeDiskGb + ' GB' : '—') +
-      kv('NVIDIA GPU', gpus) +
+      kv('NVIDIA GPU', esc(gpus)) +
       kv('$0 Agent Ready', r.roles.agent ? '<span class="badge b-ok">READY</span>' : '<span class="badge b-err">NO</span>') +
       kv('Validator / Miner', (r.roles.validatorProduction ? '<span class="badge b-ok">VAL</span>' : '<span class="badge b-warn">NO VAL</span>') + ' / ' + (r.roles.miner ? '<span class="badge b-ok">MINER</span>' : '<span class="badge b-warn">NO GPU</span>'));
   } catch (e) {
-    document.getElementById('doctorBody').innerHTML = kv('Error', e.message);
+    document.getElementById('doctorBody').innerHTML = kv('Error', esc(e.message));
   }
 }
 
@@ -352,7 +905,12 @@ document.querySelectorAll('.tab').forEach(btn => {
 document.getElementById('calcInput').addEventListener('input', updateCalc);
 document.getElementById('cmdNet').addEventListener('change', updateCmd);
 document.getElementById('cmdCap').addEventListener('input', updateCmd);
-document.getElementById('refreshBtn').addEventListener('click', () => { loadTelemetry(); loadDoctor(); });
+document.getElementById('loadWalletBtn').addEventListener('click', () => {
+  activeWalletQuery = document.getElementById('walletAddrInput').value.trim();
+  lastGoodWallet = null;
+  loadWallet();
+});
+document.getElementById('refreshBtn').addEventListener('click', () => { loadWallet(); loadTelemetry(); loadDoctor(); });
 document.getElementById('copyBtn').addEventListener('click', async () => {
   await navigator.clipboard.writeText(document.getElementById('cmdPreview').textContent);
   document.getElementById('copyBtn').textContent = TEXT.copied;
@@ -365,16 +923,17 @@ document.getElementById('verifyBtn').addEventListener('click', async () => {
   const data = await res.json();
   const cls = data.status === 'official' ? 'b-ok' : (data.status === 'scam_channel' || data.status === 'suspicious_lookalike' ? 'b-err' : 'b-warn');
   document.getElementById('verifyResult').innerHTML =
-    kv('Verdict', '<span class="badge ' + cls + '">' + String(data.status).toUpperCase() + '</span>') +
-    kv('Detail', data.reason || '');
+    kv('Verdict', '<span class="badge ' + cls + '">' + esc(String(data.status).toUpperCase()) + '</span>') +
+    kv('Detail', esc(data.reason || ''));
 });
 
 document.getElementById('copyBtn').textContent = TEXT.copyBtn;
 updateCalc();
 updateCmd();
+loadWallet();
 loadTelemetry();
 loadDoctor();
-setInterval(loadTelemetry, 20000);
+setInterval(() => { loadWallet(); loadTelemetry(); }, 20000);
 </script>
 </body>
 </html>`;
@@ -422,7 +981,7 @@ export function renderTerminalShowcaseHtml() {
   .meta { color: #cbd5e1; margin-bottom: 4px; }
   .live { color: #34d399; margin-bottom: 10px; font-size: 0.81rem; }
   .box { border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; }
-  .box-warn { border: 1px solid rgba(251,191,36,0.55); background: rgba(251,191,36,0.06); color: #fde68a; }
+  .box-warn { border: 1px solid rgba(52,211,153,0.55); background: rgba(52,211,153,0.06); color: #a7f3d0; }
   .box-menu { border: 1px solid rgba(34,211,238,0.45); background: rgba(15,23,42,0.7); }
   .box-title { font-weight: 700; margin-bottom: 6px; letter-spacing: 0.03em; }
   .item { padding: 2px 6px; border-radius: 6px; }
@@ -470,11 +1029,11 @@ export function renderTerminalShowcaseHtml() {
 <script>
 const COPY = {
   tagline: 'Zero-Dependency FLOP Network Testnet Cockpit & Mission Control',
-  warnTitle: '⚠ SECURITY & TESTNET REALITY CHECK',
+  warnTitle: '● SCORED TESTNET VOUCHER CAMPAIGN & SECURITY',
   warnLines: [
     '• Zero external dependencies (0 npm packages) — every line is locally auditable.',
     '• NEVER asks for seed phrases, private keys, or real mainnet funds.',
-    '• Opening phase is UNSCORED until the announced activation block (no backfill).',
+    '• Scored campaign LIVE since Block #448,897 — only settled inference mints Agent Vouchers.',
     '• NO official FLOP Discord, Telegram, Reddit, or Medium exists — watch out for scams.'
   ],
   menuTitle: 'MAIN CONTROL MENU',
@@ -503,16 +1062,23 @@ function render() {
 }
 async function loadLive() {
   try {
-    const r = await fetch('/api/telemetry');
+    const [r, wr] = await Promise.all([fetch('/api/telemetry'), fetch('/api/wallet')]);
     const data = await r.json();
+    const w = await wr.json();
     const tn = data.testnet;
-    const fc = data.faucet;
     if (tn && tn.ok) {
+      const balPart = w && w.configured && w.freeFlop !== null
+        ? ' · <span class="grn">Bal: ' + Number(w.freeFlop).toFixed(4) + ' FLOP</span>'
+        : '';
+      const vPart = w && w.configured && w.agentVoucherFlop !== null
+        ? ' · <span class="grn">Vouchers: ' + Number(w.agentVoucherFlop).toFixed(4) + '</span>'
+        : '';
+      const gPart = w && w.gas && w.gas.ok
+        ? ' · <span class="' + (w.gas.guarded ? 'yel' : 'grn') + '">Gas: ' + Number(w.gas.multiplier).toFixed(1) + 'x</span>'
+        : '';
       document.getElementById('liveBar').innerHTML =
         '<span class="cyan">Testnet #' + Number(tn.bestBlock).toLocaleString('en-US') + ' (v' + tn.specVersion + ')</span> ' +
-        '<span class="grn">✓ Genesis Verified</span> · ' +
-        '<span class="yel">Faucet: ' + String(fc.detectedTarget || '?').toUpperCase() + '</span> · ' +
-        '<span class="yel">Phase: UNSCORED</span>';
+        '<span class="grn">✓ Genesis</span>' + balPart + vPart + gPart;
     }
   } catch {}
 }
@@ -526,6 +1092,14 @@ loadLive();
 export function createDashboardServer(lang = 'en') {
   return http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+
+    if (parsedUrl.pathname === '/api/wallet') {
+      const explicitAddr = parsedUrl.searchParams.get('address') || '';
+      const data = await fetchWalletPortfolio(explicitAddr || null);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(data));
+      return;
+    }
 
     if (parsedUrl.pathname === '/api/telemetry') {
       const data = await fetchFullTelemetry();

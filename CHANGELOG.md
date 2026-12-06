@@ -2,6 +2,20 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.14.0] - 2026-12-06
+
+### Added
+- **Live Agent Wallet Portfolio on Mission Control (`127.0.0.1:4141` + `/api/wallet`):** Added a real-time portfolio & voucher ledger panel to `src/modules/dashboard.js` that auto-detects `~/.flop-kit/keys/agent-testnet.json` (or inspects any SS58 address via `?address=...`) and displays:
+  - **Current Free Balance & Nonce** (direct Substrate `System.Account` RPC),
+  - **Total Faucet Claims & Claim Count** (parsed from `utility.batchAll` & direct `balances` transfers on Flopscan),
+  - **Total Spent on Inference & Channel Stats** (settled 1:1 with finalized Agent Vouchers + ok/failed open counts),
+  - **Earned Agent Vouchers & Recent Mints Table**,
+  - **Reconciled Gas Fees & Stacked Allocation Bar** (`Vouchers + Gas Fees + Free Balance = Claimed`),
+  - **Live `NextFeeMultiplier` Gas Guard Badge** (`GAS GUARD ACTIVE` vs `GAS READY`),
+  - **Local `did:key` Identity Strip** linking directly to the sharded TechnoCore DID note, `/r/d-flop-kit`, and `/r/mb-flop-kit`.
+- Updated official SDK pins to **`@flop-labs/sdk@0.15.1`** and **`flop-sdk==0.7.0`** (`@flop-labs/cli@0.11.0` remains latest).
+- Updated Mission Control banner to reflect the live Scored Testnet Retained Voucher Campaign (Block `#448,897`).
+
 ## [1.13.1] - 2026-12-06
 
 ### Fixed

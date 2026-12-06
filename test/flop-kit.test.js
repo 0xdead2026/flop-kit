@@ -31,7 +31,7 @@ import {
   buildAgentClaimMessage,
   validateClaimNonce,
 } from '../src/modules/claim.js';
-import { createDashboardServer } from '../src/modules/dashboard.js';
+import { createDashboardServer, summarizeAccountLedger } from '../src/modules/dashboard.js';
 import {
   encodeBase58Btc,
   generateEncryptedDid,
@@ -740,9 +740,61 @@ test('Zero-dependency TechnoCore Chat Ed25519 signer, DID fingerprint sharding, 
   }
 });
 
+test('Dashboard account ledger reconciles faucet batchAll claims, vouchers, gas fees, and balance', () => {
+  const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
+  const summary = summarizeAccountLedger({
+    address: addr,
+    balance: { ok: true, freeFlop: 1.0522, reservedFlop: 0, nonce: 55 },
+    vouchersJson: {
+      finalizedBlock: 947922,
+      streams: [
+        { source: 'Agent', mints: 33, firstBlock: 622933, lastBlock: 704561, totalUnits: '15847400000000000000' },
+      ],
+      recent: [
+        { blockNumber: 704561, source: 'Agent', units: '8987400000000000000', timestamp: 1796325349000 },
+      ],
+    },
+    transactions: [
+      {
+        hash: '0xclaim1',
+        success: true,
+        section: 'utility',
+        method: 'batchAll',
+        sender: '5Faucet',
+        timestamp: 1796200000000,
+        params: [[
+          { section: 'balances', method: 'transferKeepAlive', args: { dest: { Id: '5Other' }, value: '1,000,000,000,000,000,000' } },
+          { section: 'balances', method: 'transferKeepAlive', args: { dest: { Id: addr }, value: '10,000,000,000,000,000,000' } },
+        ]],
+      },
+      {
+        hash: '0xclaim2',
+        success: true,
+        section: 'utility',
+        method: 'batchAll',
+        sender: '5Faucet',
+        timestamp: 1796300000000,
+        params: [[
+          { section: 'balances', method: 'transferKeepAlive', args: { dest: { Id: addr }, value: '20,000,000,000,000,000,000' } },
+        ]],
+      },
+      { hash: '0xopen1', success: true, section: 'computeChannel', method: 'openChannelWithProfiledOffer', sender: addr },
+      { hash: '0xopen2', success: false, section: 'computeChannel', method: 'openChannelWithProfiledOffer', sender: addr },
+    ],
+  });
+  assert.equal(summary.claimCount, 2);
+  assert.equal(summary.totalClaimedFlop, 30);
+  assert.equal(summary.agentVoucherFlop, 15.8474);
+  assert.equal(summary.voucherMintCount, 33);
+  assert.equal(summary.channelOpensOk, 1);
+  assert.equal(summary.channelOpensFailed, 1);
+  assert.ok(Math.abs(summary.estimatedGasFeesFlop - 13.1004) < 0.0001);
+  assert.equal(summary.recentMints[0].flop, 8.9874);
+});
+
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.13\.1/);
+  assert.match(ver, /flop-kit v1\.14\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
