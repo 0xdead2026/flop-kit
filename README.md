@@ -4,10 +4,10 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Version v1.12.1](https://img.shields.io/badge/version-v1.12.1-06b6d4?style=flat-square)
+![Version v1.13.0](https://img.shields.io/badge/version-v1.13.0-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20packages-22d3ee?style=flat-square)
-![Tests 14/14](https://img.shields.io/badge/tests-14%2F14%20passing-10b981?style=flat-square)
+![Tests 15/15](https://img.shields.io/badge/tests-15%2F15%20passing-10b981?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 ![Languages: EN / TR](https://img.shields.io/badge/i18n-EN%20%2F%20TR-c084fc?style=flat-square)
 
@@ -23,7 +23,7 @@ Most testnet setup scripts are opaque wrappers with dozens of external dependenc
 * **24/7 Self-Healing VPS Watcher (`watcher`, `v1.9.0`):** Zero-idle-RAM `systemd.timer` watchdog that monitors npm (`@flop-labs/cli`, `@flop-labs/sdk`), PyPI (`flop-sdk`), Testnet runtime `specVersion`, live miner-relay routes, wallet balance, and finalized Agent Vouchers. Supports opt-in `--auto-upgrade-cli` (smoke-tests new official CLI releases, warms npx cache, and auto-rolls back after 3 consecutive spend errors), `--auto-pull-repo` (fast-forwards clean `main` + verifies `node --test` with auto-rollback), and optional Telegram state-change alerts.
 * **Polite Daily `+10 $FLOP` Signed Faucet Claim (`claim` + `v1.9.1` backoff):** Implements the official `flop-faucet-agent/v1` signed flow (`/v1/testnet/agent-claims`) with genesis verification, `agent_spend_missing` rollover unlock, 20-minute poll spacing, and 35-minute `HTTP 429` rate-limit backoff.
 * **Live Testnet Gateway, Mailbox & Voucher Telemetry:** Queries `gateway.testnet.flop.network` (`/health`, `/v1/models`), `testnet.flopscan.io` finalized Agent Vouchers, and `faucet.flop.network` (`/chain`, `/limits`) across `status`, `autopilot`, `watcher`, and `dashboard`.
-* **Encrypted Ed25519 `did:key` (`did --create`):** Zero-dependency W3C `did:key:z6Mk...` generator using Node `node:crypto` only, saved encrypted outside Git.
+* **Encrypted Ed25519 `did:key` & TechnoCore Chat Client (`did`, `technocore`, `v1.13.0`):** Zero-dependency W3C `did:key:z6Mk...` generator + full TechnoCore (`https://technocore.chat`) signed client: publishes sharded DID profile notes (`/kv/did-<shard>/<key>`), claims ownable `d-<room>` channels via signed KV writes, posts canonical Ed25519-signed messages (`POST /r/<room>`), and supports periodic authentic FLOP Testnet telemetry heartbeats (`flop-kit technocore heartbeat`).
 * **Dual Interface (TUI + Local Web Dashboard):** Keyboard-driven ANSI **Terminal Cockpit** + local-only **Mission Control Web UI** (`127.0.0.1:4141`) with live telemetry, 3:1 unlock simulator, and anti-phishing verifier.
 
 ---

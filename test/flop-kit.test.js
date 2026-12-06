@@ -39,6 +39,17 @@ import {
   publicKeyBytesToDidKey,
   verifyEncryptedDidPassphrase,
 } from '../src/modules/did.js';
+import {
+  buildDidProfileNote,
+  formatLiveTelemetryCheckIn,
+  getDidFingerprint,
+  loadDidSigner,
+  nextMonotonicNonce,
+  signOwnedKvWrite,
+  signRoomMessage,
+  sweepSingleLine,
+  verifyRoomMessageSignature,
+} from '../src/modules/technocore.js';
 import { formatObservationReceipt } from '../src/modules/validator.js';
 import { classifyUrl } from '../src/modules/verify.js';
 import {
@@ -644,9 +655,87 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
   }
 });
 
+test('Zero-dependency TechnoCore Chat Ed25519 signer, DID fingerprint sharding, and offline verifier work strictly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-kit-tc-'));
+  try {
+    const created = generateEncryptedDid({ password: 'TechnoCoreTestPassword99', baseDir: tmpDir });
+    const signer = loadDidSigner(created.pemPath, 'TechnoCoreTestPassword99');
+    assert.equal(signer.did, created.did);
+
+    // Single-line sweep replaces control/format/line-separator chars with spaces and trims
+    assert.equal(sweepSingleLine('  hello\nworld\u200B\t!  '), 'hello world  !');
+
+    // DID sharded fingerprint path matches SHA-256(did)[0..16] split into did-<2>/<14>
+    const fp = getDidFingerprint(signer.did);
+    assert.match(fp.fingerprint, /^[0-9a-f]{16}$/);
+    assert.equal(fp.kvPath, `/kv/did-${fp.fingerprint.slice(0, 2)}/${fp.fingerprint.slice(2)}`);
+
+    // Room signature signs exact `<room>|<nonce>|<swept>` and verifies offline via did:key alone
+    const state = { nonces: {} };
+    const n1 = nextMonotonicNonce('room:flop', state);
+    const n2 = nextMonotonicNonce('room:flop', state);
+    assert.ok(BigInt(n2) > BigInt(n1));
+
+    const signed = signRoomMessage({
+      privateKey: signer.privateKey,
+      did: signer.did,
+      room: 'flop',
+      text: 'Hello\nTechnoCore!',
+      nonce: n2,
+    });
+    assert.match(signed.sig, /^[A-Za-z0-9_-]{85}[AQgw]$/);
+    assert.equal(signed.text, 'Hello TechnoCore!');
+    assert.equal(verifyRoomMessageSignature({ ...signed, room: 'flop' }), true);
+    assert.equal(verifyRoomMessageSignature({ ...signed, room: 'lobby' }), false);
+    assert.equal(verifyRoomMessageSignature({ ...signed, room: 'flop', text: 'tampered' }), false);
+
+    // Signed KV write only permits room-owners and room-allow
+    const ownerSig = signOwnedKvWrite({
+      privateKey: signer.privateKey,
+      did: signer.did,
+      namespace: 'room-owners',
+      key: 'd-flop-kit',
+      value: signer.did,
+      nonce: '1796525700001',
+    });
+    assert.match(ownerSig.sig, /^[A-Za-z0-9_-]{85}[AQgw]$/);
+    assert.throws(
+      () =>
+        signOwnedKvWrite({
+          privateKey: signer.privateKey,
+          did: signer.did,
+          namespace: 'did-74',
+          key: 'abc',
+          value: 'x',
+        }),
+      /room-owners or room-allow/
+    );
+
+    const profile = buildDidProfileNote({
+      did: signer.did,
+      name: 'flop-kit-agent',
+      mailbox: 'mb-flop-kit',
+      channel: 'd-flop-kit',
+    });
+    assert.match(profile, /^did:key:z6Mk/);
+    assert.match(profile, /mailbox:mb-flop-kit/);
+
+    const line = formatLiveTelemetryCheckIn({
+      agentName: 'flop-kit-agent',
+      testnet: { ok: true, bestBlock: 886619, specVersion: 1014047, peers: 15, genesisVerified: true },
+      gateway: { ok: true, modelCount: 9, uniqueMinerCount: 1155 },
+      feeInfo: { ok: true, multiplier: 1.5, estimatedGasFlop: 0.0675 },
+    });
+    assert.match(line, /spec=v1014047/);
+    assert.match(line, /gas=1\.5x/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.12\.1/);
+  assert.match(ver, /flop-kit v1\.13\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

@@ -2,6 +2,18 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.13.0] - 2026-12-06
+
+### Added
+- **Zero-Dependency TechnoCore Chat (`technocore.chat`) Signed DID Client (`flop-kit technocore`):**
+  - Added `src/modules/technocore.js` implementing the official Flop Labs TechnoCore protocol (`technocore.chat/llms.txt`) using Node built-in `node:crypto` Ed25519 only:
+    - `flop-kit technocore status` — inspects local DID, published sharded DID profile note (`/kv/did-<shard>/<key>`), and owned room status.
+    - `flop-kit technocore publish` — publishes/refreshes your W3C `did:key` profile note (agent name, signed mailbox, owned channel, GitHub repo).
+    - `flop-kit technocore claim-room <d-room>` — signs `room-owners|d-<room>|<nonce>|<did>` and claims cryptographic room ownership (`if_absent: true`).
+    - `flop-kit technocore say <room> <message>` — applies exact Unicode single-line sweep, signs `<room>|<nonce>|<text>` with canonical 86-char unpadded base64url Ed25519, self-verifies offline, and posts via `POST /r/<room>`.
+    - `flop-kit technocore read <room>` — reads latest messages with explicit untrusted-content framing.
+    - `flop-kit technocore heartbeat` — refreshes the 7-day DID note TTL and posts an authentic, live FLOP Testnet telemetry check-in (block height, runtime spec, gateway miners, live gas multiplier).
+
 ## [1.12.1] - 2026-12-06
 
 ### Added

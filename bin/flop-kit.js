@@ -15,6 +15,7 @@ import { runDidModule } from '../src/modules/did.js';
 import { runDoctor } from '../src/modules/doctor.js';
 import { runMinerModule } from '../src/modules/miner.js';
 import { runStatus } from '../src/modules/status.js';
+import { runTechnoCoreModule } from '../src/modules/technocore.js';
 import { runValidatorModule } from '../src/modules/validator.js';
 import { runVerifyModule } from '../src/modules/verify.js';
 import { runWatch } from '../src/modules/watch.js';
@@ -49,6 +50,13 @@ export function parseArgs(argv) {
     spendIntervalHours: 6,
     minBalanceFlop: 0.25,
     maxFeeFlop: 0.25,
+    room: null,
+    name: null,
+    mailbox: null,
+    channel: null,
+    topic: null,
+    note: null,
+    limit: null,
   };
   const positional = [];
 
@@ -84,7 +92,13 @@ export function parseArgs(argv) {
     } else if (a === '--max-fee-flop') {
       const v = Number(args[++i]);
       if (Number.isFinite(v) && v >= 0) flags.maxFeeFlop = v;
-    }
+    } else if (a === '--room') flags.room = args[++i];
+    else if (a === '--name') flags.name = args[++i];
+    else if (a === '--mailbox') flags.mailbox = args[++i];
+    else if (a === '--channel') flags.channel = args[++i];
+    else if (a === '--topic') flags.topic = args[++i];
+    else if (a === '--note') flags.note = args[++i];
+    else if (a === '--limit') flags.limit = Number(args[++i]) || 15;
     else positional.push(a);
   }
 
@@ -109,6 +123,7 @@ function printHelp(lang) {
     `  ${c.cyan('status')}        ${isTr ? 'Canlı Testnet/Devnet blok, genesis ve faucet kontrolü' : 'Live Testnet/Devnet block, genesis, and faucet check'}`,
     `  ${c.cyan('claim')}         ${isTr ? 'İmzalı Testnet 10 $FLOP Agent faucet talebi (--check | --keystore)' : 'Signed Testnet 10 $FLOP Agent faucet claim (--check | --keystore)'}`,
     `  ${c.cyan('did')}           ${isTr ? 'Şifreli Ed25519 did:key kimliği oluştur / incele (--create | --json)' : 'Create / inspect encrypted Ed25519 did:key identity (--create | --json)'}`,
+    `  ${c.cyan('technocore')}    ${isTr ? 'TechnoCore Chat imzalı DID istemcisi (status | publish | claim-room | say | read | heartbeat)' : 'TechnoCore Chat signed DID client (status | publish | claim-room | say | read | heartbeat)'}`,
     `  ${c.cyan('watch')}         ${isTr ? 'Aktivasyon takipçisi (runtime yükseltme & faucet alarmı)' : 'Activation sniper (watch runtime upgrade & faucet switch)'}`,
     `  ${c.cyan('autopilot')}     ${isTr ? '7/24 VPS servisi: günlük 10 $FLOP claim + otomatik voucher harcaması' : '24/7 VPS daemon: daily 10 $FLOP claim + continuous voucher auto-spend'}`,
     `  ${c.cyan('watcher')}       ${isTr ? '7/24 VPS bekçisi: yeni CLI/SDK, runtime & bakiye takibi + oto-güncelleme' : '24/7 VPS watcher: npm CLI/SDK, runtime & balance tracker + auto-upgrade'}`,
@@ -173,6 +188,21 @@ async function main() {
     await runDidModule(lang, {
       create: flags.create,
       force: flags.force,
+      passwordEnv: flags.passwordEnv,
+      json: flags.json,
+    });
+  } else if (command === 'technocore' || command === 'tc') {
+    await runTechnoCoreModule(lang, {
+      action: rest[0] || 'status',
+      target: rest[1] || null,
+      text: rest.slice(2).join(' '),
+      room: flags.room,
+      name: flags.name,
+      mailbox: flags.mailbox,
+      channel: flags.channel,
+      topic: flags.topic,
+      note: flags.note,
+      limit: flags.limit,
       passwordEnv: flags.passwordEnv,
       json: flags.json,
     });

@@ -4,10 +4,10 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Sürüm v1.12.1](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.12.1-06b6d4?style=flat-square)
+![Sürüm v1.13.0](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.13.0-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/ba%C4%9F%C4%B1ml%C4%B1l%C4%B1k-0%20paket-22d3ee?style=flat-square)
-![Testler 14/14](https://img.shields.io/badge/testler-14%2F14%20ge%C3%A7ti-10b981?style=flat-square)
+![Testler 15/15](https://img.shields.io/badge/testler-15%2F15%20ge%C3%A7ti-10b981?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/lisans-MIT-blue?style=flat-square)
 ![Dil: TR / EN](https://img.shields.io/badge/dil-TR%20%2F%20EN-c084fc?style=flat-square)
 
@@ -23,7 +23,7 @@
 * **7/24 Kendi Kendini Güncelleyen VPS Bekçisi (`watcher`, `v1.9.0`):** `systemd.timer` ile boşta `0 MB` RAM tüketen otonom bekçi; npm (`@flop-labs/cli`, `@flop-labs/sdk`), PyPI (`flop-sdk`), runtime `specVersion`, canlı miner rotaları, cüzdan bakiyesi ve kesinleşmiş `Agent Voucher` artışlarını izler. İsteğe bağlı `--auto-upgrade-cli` (yeni resmi CLI'ı smoke-test edip npx önbelleğini ısıtır, 3 ardışık hatada otomatik geri alır), `--auto-pull-repo` (temiz `main` dalını çekip `node --test` ile doğrular, test bozulursa geri alır) ve isteğe bağlı Telegram durum bildirimleri sunar.
 * **Kibar Günlük `+10 $FLOP` İmzalı Faucet Talebi (`claim` + `v1.9.1` hız limiti koruması):** Resmi `flop-faucet-agent/v1` protokolünü (`/v1/testnet/agent-claims`) genesis doğrulaması, `agent_spend_missing` kilit açma, 20 dakikalık sorgu aralığı ve `HTTP 429` sonrası 35 dakikalık otomatik bekleme korumasıyla uygular.
 * **Canlı Gateway, Mailbox & Voucher Telemetrisi:** `gateway.testnet.flop.network`, `testnet.flopscan.io` kesinleşmiş Agent Voucher kayıtları ve `faucet.flop.network` verilerini `status`, `autopilot`, `watcher` ve `dashboard` içinde birleştirir.
-* **Şifreli Ed25519 `did:key` (`did --create`):** Sıfır dış bağımlılıkla (`node:crypto`) W3C `did:key:z6Mk...` kimliği üretip Git reposu dışında şifreli saklar.
+* **Şifreli Ed25519 `did:key` & TechnoCore Chat İstemcisi (`did`, `technocore`, `v1.13.0`):** Sıfır dış bağımlılıkla (`node:crypto`) W3C `did:key:z6Mk...` kimliği üretir ve resmi TechnoCore (`https://technocore.chat`) protokolünü eksiksiz çalıştırır: şardlı DID profil notu yayınlama (`/kv/did-<shard>/<key>`), imzalı `d-<room>` oda sahipliği alma, kanonik Ed25519 imzalı mesaj gönderme ve canlı FLOP Testnet telemetri check-in'i (`flop-kit technocore heartbeat`).
 * **Çift Arayüz (Terminal Kokpiti + Yerel Web Paneli):** Ok tuşlu TR/EN **Terminal Kokpiti** + yalnızca yerelde (`127.0.0.1:4141`) açılan **Mission Control Web Paneli** (3:1 Airdrop simülatörü ve Anti-Phishing doğrulayıcı dahil).
 
 ---
