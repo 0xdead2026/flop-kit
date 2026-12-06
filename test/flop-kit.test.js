@@ -108,7 +108,7 @@ test('Airdrop unlock math matches ratified protocol formulas', () => {
 
 test('Official session command builder uses session run and spend cap', () => {
   const cmd = buildOfficialSessionCommand({ network: 'testnet', maxFlop: '0.02' });
-  assert.match(cmd, /@flop-labs\/cli@0\.10\.8/);
+  assert.match(cmd, /@flop-labs\/cli@0\.11\.0/);
   assert.match(cmd, /session run/);
   assert.match(cmd, /qwen\/qwen3-14b/);
   assert.match(cmd, /--max-flop 0\.02/);
@@ -430,11 +430,12 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
     {
       data: [
         { miner: '5ExpiredMinerAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now - 10_000 },
-        { miner: '5LiveMinerOneAddress111111111111111111111111111', model: 'qwen/qwen3-4b', expiresAt: now + 35_000 },
-        { miner: '5LiveMinerTwoAddress222222222222222222222222222', model: 'qwen/qwen3-14b', expiresAt: now + 62_000 },
+        { miner: '5TooExpensiveRelayMiner111111111111111111111111', model: 'qwen/qwen3-14b', minEscrowRaw: '50000000000000000000', expiresAt: now + 62_000 },
+        { miner: '5LiveMinerOneAddress111111111111111111111111111', model: 'qwen/qwen3-4b', minEscrowRaw: '10000000000000000', expiresAt: now + 35_000 },
+        { miner: '5LiveMinerTwoAddress222222222222222222222222222', model: 'qwen/qwen3-14b', minEscrowRaw: '8000000000000000000', expiresAt: now + 62_000 },
       ],
     },
-    { totalCount: 1, nowMs: now }
+    { totalCount: 1, nowMs: now, maxFlop: 9.95 }
   );
   assert.equal(relayRoutes.length, 2);
   assert.equal(relayRoutes[0].address, '5LiveMinerTwoAddress222222222222222222222222222');
@@ -496,7 +497,7 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
 
   // Active CLI override only accepts official @flop-labs/cli@semver
   assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: '@flop-labs/cli@0.10.9' }), '@flop-labs/cli@0.10.9');
-  assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: 'evil-pkg@1.0.0; rm -rf /' }), '@flop-labs/cli@0.10.8');
+  assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: 'evil-pkg@1.0.0; rm -rf /' }), '@flop-labs/cli@0.11.0');
 
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
@@ -609,7 +610,7 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.11\.0/);
+  assert.match(ver, /flop-kit v1\.12\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

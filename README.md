@@ -4,7 +4,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Version v1.11.0](https://img.shields.io/badge/version-v1.11.0-06b6d4?style=flat-square)
+![Version v1.12.0](https://img.shields.io/badge/version-v1.12.0-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20packages-22d3ee?style=flat-square)
 ![Tests 14/14](https://img.shields.io/badge/tests-14%2F14%20passing-10b981?style=flat-square)
@@ -15,7 +15,7 @@
 
 ## Why `flop-kit` Is Different
 
-Most testnet setup scripts are opaque wrappers with dozens of external dependencies and outdated commands. `flop-kit` is engineered from scratch around the **official Flop Labs documentation** (`docs.flop.network`, `flop.network/llms.txt`, and `@flop-labs/cli@0.10.8` / `@flop-labs/sdk@0.14.1`):
+Most testnet setup scripts are opaque wrappers with dozens of external dependencies and outdated commands. `flop-kit` is engineered from scratch around the **official Flop Labs documentation** (`docs.flop.network`, `flop.network/llms.txt`, and `@flop-labs/cli@0.11.0` / `@flop-labs/sdk@0.15.0`):
 
 * **0 External Dependencies:** Pure modern Node.js ESM (`"dependencies": {}`). No `npm install`, no Python `venv` headaches, zero supply-chain risk — every line is auditable in minutes.
 * **Live Scored Agent Voucher Autopilot (`v1.8.0` – `v1.9.1`):** Discovers live verified Testnet miners via `chat.flop.network/api/miner-relay` (plus `mailbox.testnet.flop.network/api/session-offers` and Testnet broker/gateway fallbacks), verifies Testnet genesis with `POST /session/info-proof` before opening a channel, rotates across live miners (auto-skipping errored/busy miners), and uses a built-in ephemeral `127.0.0.1` loopback `/session/*` forwarder to settle cooperative channels 1:1 into finalized **Agent Vouchers** on `v1014042`.
@@ -30,7 +30,7 @@ Most testnet setup scripts are opaque wrappers with dozens of external dependenc
 
 ## Quickstart (Zero Install Required)
 
-Requires **Node.js 20+** (Node **22+** recommended for running official `@flop-labs/cli@0.10.8`).
+Requires **Node.js 20+** (Node **22+** recommended for running official `@flop-labs/cli@0.11.0`).
 
 ```bash
 git clone https://github.com/0xdead2026/flop-kit.git

@@ -18,7 +18,7 @@ WATCHER_SERVICE="/etc/systemd/system/flop-kit-watcher.service"
 WATCHER_TIMER="/etc/systemd/system/flop-kit-watcher.timer"
 KEYS_DIR="${HOME}/.flop-kit/keys"
 KEYSTORE_PATH="${KEYS_DIR}/agent-testnet.json"
-DEFAULT_CLI_PKG="@flop-labs/cli@0.10.8"
+DEFAULT_CLI_PKG="@flop-labs/cli@0.11.0"
 
 TIMER_INTERVAL="${FLOP_AUTOPILOT_TIMER_INTERVAL:-5min}"
 WATCHER_INTERVAL="${FLOP_WATCHER_TIMER_INTERVAL:-15min}"
@@ -148,8 +148,8 @@ Environment=NODE_OPTIONS=--max-old-space-size=192
 EnvironmentFile=-${WATCHER_ENV_FILE}
 EnvironmentFile=-${ENV_DIR}/watcher-notify.env
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/bin/flop-kit.js watcher --once --keystore ${KEYSTORE_PATH} --env-file ${WATCHER_ENV_FILE} --auto-upgrade-cli --auto-pull-repo --repo-dir ${INSTALL_DIR}
-TimeoutStartSec=180
-MemoryMax=280M
+TimeoutStartSec=240
+MemoryMax=450M
 StandardOutput=journal
 StandardError=journal
 EOF

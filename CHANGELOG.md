@@ -2,6 +2,15 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.12.0] - 2026-12-06
+
+### Added
+- Upgraded official pins for FLOP Testnet runtime **`v1014047`**: **`@flop-labs/cli@0.11.0`**, **`@flop-labs/sdk@0.15.0`**, and **`flop-sdk==0.6.0`**.
+- Added `minEscrowRaw` filtering to `selectChatMinerRelayRoute()` to match the new `minEscrowRaw` field published on `chat.flop.network/api/miner-relay`.
+
+### Fixed
+- Fixed V8 heap OOM during `flop-kit watcher --auto-upgrade-cli` on 1 GB RAM VPS nodes: `smokeTestOfficialCli()` and `executeDirectSessionSpend()` now spawn `npx` with `NODE_OPTIONS=--max-old-space-size=384` (and `180s` smoke timeout) instead of inheriting a tight `192MB` parent watcher limit.
+
 ## [1.11.0] - 2026-12-03
 
 ### Added

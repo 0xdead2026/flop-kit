@@ -79,7 +79,7 @@ export const MESSAGES = Object.freeze({
       warningUnscored:
         'Testnet is in its unscored opening phase (public agent inference opens soon). Practice safely on Devnet today, or keep autopilot armed for --network testnet.',
       actions: [
-        '1. Check official @flop-labs/cli@0.10.8 availability',
+        '1. Check official @flop-labs/cli@0.11.0 availability',
         '2. Create / inspect dedicated local keystore directory (~/.flop-kit/keys)',
         '3. Generate official `session run` command (capped test FLOP spend)',
         '4. View Hermes Agent + Hosted MCP (https://mcp.flop.network/mcp) setup',
@@ -199,7 +199,7 @@ export const MESSAGES = Object.freeze({
       warningUnscored:
         'Testnet şu an puansız açılış aşamasında (halka açık agent inference yakında açılacak). Devnet üzerinde prova yapabilir veya --network testnet için autopilot hazır bekletebilirsin.',
       actions: [
-        '1. Resmi @flop-labs/cli@0.10.8 erişilebilirliğini kontrol et',
+        '1. Resmi @flop-labs/cli@0.11.0 erişilebilirliğini kontrol et',
         '2. Ayrı yerel keystore klasörü oluştur / incele (~/.flop-kit/keys)',
         '3. Resmi `session run` (bütçe limitli harcama) komutu üret',
         '4. Hermes Agent + Hosted MCP (https://mcp.flop.network/mcp) kurulum bilgisi',

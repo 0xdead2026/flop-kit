@@ -467,15 +467,25 @@ export async function probeAccountVouchers(address, timeoutMs = 12000) {
   }
 }
 
-export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.now() } = {}) {
+export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.now(), maxFlop = null } = {}) {
   const list = Array.isArray(json?.data) ? json.data : [];
-  const wellFormed = list.filter(
-    (r) =>
-      typeof r?.miner === 'string' &&
-      r.miner.length >= 20 &&
-      typeof r?.model === 'string' &&
-      r.model.length > 0
-  );
+  const maxFlopPlanck =
+    Number(maxFlop) > 0 ? BigInt(Math.round(Number(maxFlop) * 1e6)) * 10n ** 12n : null;
+  const wellFormed = list.filter((r) => {
+    if (
+      typeof r?.miner !== 'string' ||
+      r.miner.length < 20 ||
+      typeof r?.model !== 'string' ||
+      r.model.length === 0
+    ) {
+      return false;
+    }
+    const rawMin = r?.minEscrowRaw !== undefined && r?.minEscrowRaw !== null ? String(r.minEscrowRaw) : null;
+    if (maxFlopPlanck !== null && rawMin && /^\d+$/.test(rawMin) && BigInt(rawMin) > maxFlopPlanck) {
+      return false;
+    }
+    return true;
+  });
   // miner-relay uses a short ~60-75s rolling cache TTL; allow anything with >2s remaining
   const fresh = wellFormed.filter(
     (r) => !Number.isFinite(r.expiresAt) || r.expiresAt > nowMs + 2_000
@@ -492,25 +502,26 @@ export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.n
     endpoint: `https://chat.flop.network/api/miner-session/${r.miner}`,
     indexerUrl: OFFICIAL_LINKS.mailboxTestnet,
     enclaveKey: r.enclaveKey || null,
+    minEscrowRaw: r.minEscrowRaw || null,
     expiresAt: r.expiresAt || null,
     venueVerified: true,
     via: 'offer',
   }));
 }
 
-export async function probeChatMinerRelay({ totalCount = 0, timeoutMs = 15000 } = {}) {
+export async function probeChatMinerRelay({ totalCount = 0, maxFlop = null, timeoutMs = 15000 } = {}) {
   const url = assertOfficialUrl('https://chat.flop.network/api/miner-relay');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.9.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.12.0', Accept: 'application/json' },
       signal: controller.signal,
     });
     if (!res.ok) return { ok: false, statusCode: res.status, routeCount: 0, miner: null };
     const json = await res.json().catch(() => null);
-    const ordered = selectChatMinerRelayRoute(json, { totalCount });
+    const ordered = selectChatMinerRelayRoute(json, { totalCount, maxFlop });
     const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
     // Liveness pre-check: confirm the miner answers POST /session/info-proof with matching Testnet genesis before opening a channel
     for (const candidate of ordered.slice(0, 8)) {
@@ -951,7 +962,7 @@ async function executeDirectSessionSpend({
 
     const { stdout, stderr, exitCode } = await new Promise((resolve, reject) => {
       const child = spawn(execBin, execArgs, {
-        env: process.env,
+        env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=384' },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -1179,8 +1190,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
           }
           const rotationIdx = (spendState?.totalCount || 0) + (spendState?.consecutiveErrors || 0);
           const [relayProbe, mailboxProbe, brokerProbe, enrollProbe, fallbackMiner] = await Promise.all([
-            probeChatMinerRelay({ totalCount: rotationIdx }),
-            probeMailboxOffers(8000, gw?.models || []),
+            probeChatMinerRelay({ totalCount: rotationIdx, maxFlop: capCheck.capFlop }),
+            probeMailboxOffers(10000, gw?.models || []),
             probeTestnetBroker(keystoreAddress),
             probeGatewayWalletEnrollment(keystoreAddress),
             findDirectOfferMiner(),

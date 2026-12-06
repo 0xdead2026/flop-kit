@@ -4,7 +4,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Sürüm v1.11.0](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.11.0-06b6d4?style=flat-square)
+![Sürüm v1.12.0](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.12.0-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/ba%C4%9F%C4%B1ml%C4%B1l%C4%B1k-0%20paket-22d3ee?style=flat-square)
 ![Testler 14/14](https://img.shields.io/badge/testler-14%2F14%20ge%C3%A7ti-10b981?style=flat-square)
@@ -15,7 +15,7 @@
 
 ## `flop-kit` Neden Farklı?
 
-Çoğu testnet aracı onlarca harici kütüphane kuran, güncel olmayan komutlar kullanan basit sarmalayıcılardır. `flop-kit`, tamamen **resmi Flop Labs dökümanları** (`docs.flop.network`, `flop.network/llms.txt` ve `@flop-labs/cli@0.10.8` / `@flop-labs/sdk@0.14.1`) temel alınarak sıfırdan geliştirildi:
+Çoğu testnet aracı onlarca harici kütüphane kuran, güncel olmayan komutlar kullanan basit sarmalayıcılardır. `flop-kit`, tamamen **resmi Flop Labs dökümanları** (`docs.flop.network`, `flop.network/llms.txt` ve `@flop-labs/cli@0.11.0` / `@flop-labs/sdk@0.15.0`) temel alınarak sıfırdan geliştirildi:
 
 * **0 Harici Bağımlılık:** Saf modern Node.js ESM (`"dependencies": {}`). `npm install` yok, Python `venv` hatası yok, tedarik zinciri riski yok — kodun tamamı dakikalar içinde denetlenebilir.
 * **Canlı Puanlı `Agent Voucher` Otopilotu (`v1.8.0` – `v1.9.1`):** Canlı doğrulanmış Testnet miner'larını `chat.flop.network/api/miner-relay` (artı `mailbox.testnet.flop.network/api/session-offers` ve Testnet broker/gateway yedekleri) üzerinden bulur; kanal açmadan önce `POST /session/info-proof` ile canlılık ve Testnet genesis doğrulaması yapar; hata veren/meşgul miner'ları otomatik atlayıp 8 canlı rota arasında döner ve yerleşik `127.0.0.1` loopback `/session/*` yönlendiricisiyle kooperatif oturumları `v1014042` üzerinde **1:1 kesinleşmiş `Agent Voucher`** olarak zincire işler.
@@ -30,7 +30,7 @@
 
 ## Hızlı Başlangıç (Kurulum / `npm install` Gerekmez)
 
-**Node.js 20+** gerekir (Resmi `@flop-labs/cli@0.10.8` için **Node 22+** önerilir).
+**Node.js 20+** gerekir (Resmi `@flop-labs/cli@0.11.0` için **Node 22+** önerilir).
 
 ```bash
 git clone https://github.com/0xdead2026/flop-kit.git

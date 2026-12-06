@@ -152,18 +152,23 @@ export async function fetchOfficialRegistryVersions(timeoutMs = 8000) {
   };
 }
 
-export async function smokeTestOfficialCli(cliPackage, timeoutMs = 90000) {
+export async function smokeTestOfficialCli(cliPackage, timeoutMs = 180000) {
   if (!CLI_PACKAGE_RE.test(String(cliPackage || '').trim())) {
     return { ok: false, error: `Invalid CLI package: ${cliPackage}` };
   }
   const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
   const cliArgs = ['--yes', '--package', cliPackage.trim(), 'flop', '--version'];
   const execArgs = process.platform === 'win32' ? ['/d', '/s', '/c', 'npx', ...cliArgs] : cliArgs;
+  // npm/npx unpacking @flop-labs/cli + @polkadot/* needs ~280-350MB V8 heap; never inherit a tight 192MB parent cap
+  const childEnv = {
+    ...process.env,
+    NODE_OPTIONS: '--max-old-space-size=384',
+  };
 
   try {
     const res = await new Promise((resolve, reject) => {
       const child = spawn(execBin, execArgs, {
-        env: process.env,
+        env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       });

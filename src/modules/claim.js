@@ -12,7 +12,7 @@
  *      (never stores passwords or private keys).
  *
  * Zero-dependency architecture: locates @polkadot/keyring + @polkadot/util-crypto from the
- * official @flop-labs/cli@0.10.8 cache so flop-kit keeps `"dependencies": {}`.
+ * official @flop-labs/cli@0.11.0 cache so flop-kit keeps `"dependencies": {}`.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -113,7 +113,7 @@ function ensurePolkadotModules() {
   let nm = findPolkadotNodeModules();
   if (nm) return nm;
 
-  // Warm official @flop-labs/cli@0.10.8 npx cache cleanly (no extra third-party deps)
+  // Warm official @flop-labs/cli@0.11.0 npx cache cleanly (no extra third-party deps)
   const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
   const execArgs =
     process.platform === 'win32'
