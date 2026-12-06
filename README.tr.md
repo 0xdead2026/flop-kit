@@ -4,7 +4,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Sürüm v1.13.0](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.13.0-06b6d4?style=flat-square)
+![Sürüm v1.13.1](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.13.1-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/ba%C4%9F%C4%B1ml%C4%B1l%C4%B1k-0%20paket-22d3ee?style=flat-square)
 ![Testler 15/15](https://img.shields.io/badge/testler-15%2F15%20ge%C3%A7ti-10b981?style=flat-square)

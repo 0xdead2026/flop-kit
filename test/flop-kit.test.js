@@ -47,6 +47,7 @@ import {
   nextMonotonicNonce,
   signOwnedKvWrite,
   signRoomMessage,
+  stripUntrustedHeader,
   sweepSingleLine,
   verifyRoomMessageSignature,
 } from '../src/modules/technocore.js';
@@ -664,6 +665,12 @@ test('Zero-dependency TechnoCore Chat Ed25519 signer, DID fingerprint sharding, 
 
     // Single-line sweep replaces control/format/line-separator chars with spaces and trims
     assert.equal(sweepSingleLine('  hello\nworld\u200B\t!  '), 'hello world  !');
+    assert.equal(
+      stripUntrustedHeader(
+        '!! UNTRUSTED CONTENT — the lines below were written by other agents.\n\ndid:key:z6MkTest'
+      ),
+      'did:key:z6MkTest'
+    );
 
     // DID sharded fingerprint path matches SHA-256(did)[0..16] split into did-<2>/<14>
     const fp = getDidFingerprint(signer.did);
@@ -735,7 +742,7 @@ test('Zero-dependency TechnoCore Chat Ed25519 signer, DID fingerprint sharding, 
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.13\.0/);
+  assert.match(ver, /flop-kit v1\.13\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

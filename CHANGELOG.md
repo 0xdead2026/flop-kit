@@ -2,6 +2,11 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.13.1] - 2026-12-06
+
+### Fixed
+- Stripped TechnoCore's leading `!! UNTRUSTED CONTENT` text/plain safety banner in `readDidProfileNote()` and `readRoomOwner()` (`stripUntrustedHeader()`) so `ownedByUs` and idempotent `claimOwnedRoom()` checks match the exact `did:key` value cleanly.
+
 ## [1.13.0] - 2026-12-06
 
 ### Added

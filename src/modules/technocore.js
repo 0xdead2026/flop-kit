@@ -43,6 +43,12 @@ export function sweepSingleLine(text) {
     .trim();
 }
 
+export function stripUntrustedHeader(rawText) {
+  return String(rawText ?? '')
+    .replace(/^!! UNTRUSTED CONTENT[^\r\n]*\r?\n(?:\r?\n)?/i, '')
+    .trim();
+}
+
 export function validateTechnoCoreName(name, label = 'name') {
   const s = String(name || '');
   if (!NAME_RE.test(s)) {
@@ -281,11 +287,23 @@ export async function readDidProfileNote(did) {
   const fp = getDidFingerprint(did);
   const sharded = await technoCoreFetch(fp.kvPath);
   if (sharded.ok) {
-    return { ok: true, status: sharded.status, path: fp.kvPath, value: sharded.text.trim(), ...fp };
+    return {
+      ok: true,
+      status: sharded.status,
+      path: fp.kvPath,
+      value: stripUntrustedHeader(sharded.text),
+      ...fp,
+    };
   }
   const legacy = await technoCoreFetch(fp.legacyKvPath);
   if (legacy.ok) {
-    return { ok: true, status: legacy.status, path: fp.legacyKvPath, value: legacy.text.trim(), ...fp };
+    return {
+      ok: true,
+      status: legacy.status,
+      path: fp.legacyKvPath,
+      value: stripUntrustedHeader(legacy.text),
+      ...fp,
+    };
   }
   return { ok: false, status: sharded.status, path: fp.kvPath, value: null, ...fp };
 }
@@ -325,7 +343,7 @@ export async function readRoomOwner(room) {
     ok: res.ok,
     status: res.status,
     room: safeRoom,
-    owner: res.ok ? res.text.trim() : null,
+    owner: res.ok ? stripUntrustedHeader(res.text) : null,
   };
 }
 
