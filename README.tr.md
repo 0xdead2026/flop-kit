@@ -4,10 +4,10 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Sürüm v1.14.1](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.14.1-06b6d4?style=flat-square)
+![Sürüm v1.15.0](https://img.shields.io/badge/s%C3%BCr%C3%BCm-v1.15.0-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/ba%C4%9F%C4%B1ml%C4%B1l%C4%B1k-0%20paket-22d3ee?style=flat-square)
-![Testler 16/16](https://img.shields.io/badge/testler-16%2F16%20ge%C3%A7ti-10b981?style=flat-square)
+![Testler 17/17](https://img.shields.io/badge/testler-17%2F17%20ge%C3%A7ti-10b981?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/lisans-MIT-blue?style=flat-square)
 ![Dil: TR / EN](https://img.shields.io/badge/dil-TR%20%2F%20EN-c084fc?style=flat-square)
 
@@ -15,7 +15,7 @@
 
 ## `flop-kit` Neden Farklı?
 
-Çoğu testnet aracı onlarca harici kütüphane kuran, güncel olmayan komutlar kullanan basit sarmalayıcılardır. `flop-kit`, tamamen **resmi Flop Labs dökümanları** (`docs.flop.network`, `flop.network/llms.txt` ve `@flop-labs/cli@0.11.0` / `@flop-labs/sdk@0.15.1`) temel alınarak sıfırdan geliştirildi:
+Çoğu testnet aracı onlarca harici kütüphane kuran, güncel olmayan komutlar kullanan basit sarmalayıcılardır. `flop-kit`, tamamen **resmi Flop Labs dökümanları** (`docs.flop.network`, `flop.network/llms.txt` ve `@flop-labs/cli@0.11.1` / `@flop-labs/sdk@0.16.0`) temel alınarak sıfırdan geliştirildi:
 
 * **0 Harici Bağımlılık:** Saf modern Node.js ESM (`"dependencies": {}`). `npm install` yok, Python `venv` hatası yok, tedarik zinciri riski yok — kodun tamamı dakikalar içinde denetlenebilir.
 * **Canlı Puanlı `Agent Voucher` Otopilotu (`v1.8.0` – `v1.9.1`):** Canlı doğrulanmış Testnet miner'larını `chat.flop.network/api/miner-relay` (artı `mailbox.testnet.flop.network/api/session-offers` ve Testnet broker/gateway yedekleri) üzerinden bulur; kanal açmadan önce `POST /session/info-proof` ile canlılık ve Testnet genesis doğrulaması yapar; hata veren/meşgul miner'ları otomatik atlayıp 8 canlı rota arasında döner ve yerleşik `127.0.0.1` loopback `/session/*` yönlendiricisiyle kooperatif oturumları `v1014042` üzerinde **1:1 kesinleşmiş `Agent Voucher`** olarak zincire işler.
@@ -24,7 +24,8 @@
 * **Kibar Günlük `+10 $FLOP` İmzalı Faucet Talebi (`claim` + `v1.9.1` hız limiti koruması):** Resmi `flop-faucet-agent/v1` protokolünü (`/v1/testnet/agent-claims`) genesis doğrulaması, `agent_spend_missing` kilit açma, 20 dakikalık sorgu aralığı ve `HTTP 429` sonrası 35 dakikalık otomatik bekleme korumasıyla uygular.
 * **Canlı Gateway, Mailbox & Voucher Telemetrisi:** `gateway.testnet.flop.network`, `testnet.flopscan.io` kesinleşmiş Agent Voucher kayıtları ve `faucet.flop.network` verilerini `status`, `autopilot`, `watcher` ve `dashboard` içinde birleştirir.
 * **Şifreli Ed25519 `did:key` & TechnoCore Chat İstemcisi (`did`, `technocore`, `v1.13.0`):** Sıfır dış bağımlılıkla (`node:crypto`) W3C `did:key:z6Mk...` kimliği üretir ve resmi TechnoCore (`https://technocore.chat`) protokolünü eksiksiz çalıştırır: şardlı DID profil notu yayınlama (`/kv/did-<shard>/<key>`), imzalı `d-<room>` oda sahipliği alma, kanonik Ed25519 imzalı mesaj gönderme ve canlı FLOP Testnet telemetri check-in'i (`flop-kit technocore heartbeat`).
-* **Çift Arayüz (Terminal Kokpiti + Yerel Web Paneli):** Ok tuşlu TR/EN **Terminal Kokpiti** + yalnızca yerelde (`127.0.0.1:4141`) açılan **Mission Control Web Paneli** (3:1 Airdrop simülatörü ve Anti-Phishing doğrulayıcı dahil).
+* **Otomatik Haftalık Testnet Telemetri Raporları (`report`, `v1.15.0`):** Gizlilik denetiminden geçen haftalık herkese açık FLOP Testnet raporları (`reports/weekly-YYYY-Www.md` + `reports/latest.md`) üretir: 7 günlük `NextFeeMultiplier` gas yüzdelikleri (`--from-journal`), gateway modelleri/miner sayısı, faucet/sponsorluk kotaları ve yalnızca bu repoya yetkili SSH deploy key ile isteğe bağlı `--sync-pins --git-push` (herhangi bir şifre, IPv4 veya SS58 adresi görürse yazmayı reddeder).
+* **Çift Arayüz (Terminal Kokpiti + Web Paneli):** Ok tuşlu TR/EN **Terminal Kokpiti** + yalnızca yerelde (`127.0.0.1:4141`) açılan **Mission Control Web Paneli** (3:1 Airdrop simülatörü ve Anti-Phishing doğrulayıcı dahil).
 
 ---
 

@@ -18,7 +18,7 @@ WATCHER_SERVICE="/etc/systemd/system/flop-kit-watcher.service"
 WATCHER_TIMER="/etc/systemd/system/flop-kit-watcher.timer"
 KEYS_DIR="${HOME}/.flop-kit/keys"
 KEYSTORE_PATH="${KEYS_DIR}/agent-testnet.json"
-DEFAULT_CLI_PKG="@flop-labs/cli@0.11.0"
+DEFAULT_CLI_PKG="@flop-labs/cli@0.11.1"
 
 TIMER_INTERVAL="${FLOP_AUTOPILOT_TIMER_INTERVAL:-5min}"
 WATCHER_INTERVAL="${FLOP_WATCHER_TIMER_INTERVAL:-15min}"

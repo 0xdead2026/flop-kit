@@ -2,6 +2,15 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.15.0] - 2026-12-07
+
+### Added
+- **Runtime `v1014049` (block-fee upgrade `#5492`) Official Pin Upgrade:** Updated default official pins to **`@flop-labs/cli@0.11.1`**, **`@flop-labs/sdk@0.16.0`**, and **`flop-sdk==0.7.1`** (`flop-kit-watcher` auto-upgraded Tokyo VPS seamlessly 46 minutes prior to the on-chain upgrade).
+- **Automated Weekly Public Telemetry Report & Safe Git Publisher (`flop-kit report`):**
+  - Added `src/modules/report.js` generating privacy-audited markdown snapshots in `reports/weekly-YYYY-Www.md` and `reports/latest.md` (block height, runtime spec, 7-day `NextFeeMultiplier` percentiles via `--from-journal`, gateway models/miners, faucet & sponsorship quotas, official npm/PyPI versions).
+  - Strict `assertNoSensitiveData()` privacy gate blocks private keys, tokens, IPv4 host addresses, and personal SS58 addresses before writing.
+  - Optional `--sync-pins` bumps newer official CLI/SDK versions in `src/constants.js`, and `--git-push` runs `node --test` (auto-resetting on failure) before pushing via a scoped per-repo SSH deploy key.
+
 ## [1.14.1] - 2026-12-07
 
 ### Added

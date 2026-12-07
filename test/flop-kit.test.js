@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { NETWORKS } from '../src/constants.js';
+import { NETWORKS, OFFICIAL_CLI } from '../src/constants.js';
 import { MESSAGES, t } from '../src/i18n.js';
 import { buildOfficialSessionCommand } from '../src/modules/agent.js';
 import {
@@ -52,6 +52,14 @@ import {
   verifyRoomMessageSignature,
 } from '../src/modules/technocore.js';
 import { formatObservationReceipt } from '../src/modules/validator.js';
+import {
+  assertNoSensitiveData,
+  computeGasStats,
+  getIsoWeekLabel,
+  parseGasSamplesFromLogText,
+  renderWeeklyReportMarkdown,
+  syncOfficialPinsInConstants,
+} from '../src/modules/report.js';
 import { classifyUrl } from '../src/modules/verify.js';
 import {
   compareSemver,
@@ -122,7 +130,7 @@ test('Airdrop unlock math matches ratified protocol formulas', () => {
 
 test('Official session command builder uses session run and spend cap', () => {
   const cmd = buildOfficialSessionCommand({ network: 'testnet', maxFlop: '0.02' });
-  assert.match(cmd, /@flop-labs\/cli@0\.11\.0/);
+  assert.ok(cmd.includes(OFFICIAL_CLI.cliPackage));
   assert.match(cmd, /session run/);
   assert.match(cmd, /qwen\/qwen3-14b/);
   assert.match(cmd, /--max-flop 0\.02/);
@@ -568,7 +576,7 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
 
   // Active CLI override only accepts official @flop-labs/cli@semver
   assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: '@flop-labs/cli@0.10.9' }), '@flop-labs/cli@0.10.9');
-  assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: 'evil-pkg@1.0.0; rm -rf /' }), '@flop-labs/cli@0.11.0');
+  assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: 'evil-pkg@1.0.0; rm -rf /' }), OFFICIAL_CLI.cliPackage);
 
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
@@ -815,9 +823,56 @@ test('Dashboard account ledger reconciles faucet batchAll claims, vouchers, gas 
   assert.equal(summary.recentMints[0].flop, 8.9874);
 });
 
+test('Weekly telemetry report generator computes gas percentiles, enforces privacy guard, and syncs pins safely', () => {
+  assert.equal(getIsoWeekLabel(new Date('2026-12-07T12:00:00Z')), '2026-W50');
+  const parsed = parseGasSamplesFromLogText('GAS(mult=48.9x est=1.2) | mult=5.0x | mult=813.5x');
+  assert.deepEqual(parsed, [48.9, 5, 813.5]);
+  const stats = computeGasStats([5, 10, 50, 100, 1000]);
+  assert.equal(stats.count, 5);
+  assert.equal(stats.min, 5);
+  assert.equal(stats.median, 50);
+  assert.equal(stats.max, 1000);
+  assert.equal(stats.pctAtOrBelow10x, 40);
+  assert.equal(stats.pctAtOrBelow50x, 60);
+
+  const md = renderWeeklyReportMarkdown({
+    weekLabel: '2026-W50',
+    generatedAt: '2026-12-07T16:30:00Z',
+    testnet: { ok: true, chainName: 'FLOP Testnet', bestBlock: 1025148, finalizedBlock: 1025145, specVersion: 1014049, genesisVerified: true, peers: 12, latencyMs: 120 },
+    gateway: { ok: true, version: '0.1.591', modelCount: 1, uniqueMinerCount: 1126, models: [{ id: 'qwen/qwen3-14b', minerCount: 400, contextLength: 40960 }] },
+    feeInfo: { ok: true, multiplier: 48.99, estimatedGasFlop: 1.2548 },
+    gasStats: stats,
+    faucet: { faucetStatus: 'open', pendingGrants: 20 },
+    limits: null,
+    packages: { cliLatest: '0.11.1', sdkLatest: '0.16.0', pythonSdkLatest: '0.7.1' },
+  });
+  assert.match(md, /2026-W50/);
+  assert.match(md, /v1014049/);
+  assert.throws(() => assertNoSensitiveData('wallet 5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY'), /Privacy guard/);
+  assert.throws(() => assertNoSensitiveData('host 203.0.113.42'), /Privacy guard/);
+  assert.throws(() => assertNoSensitiveData('ghp_abcdefghijklmnopqrstuvwxyz123456'), /Privacy guard/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flop-kit-pins-'));
+  try {
+    const cPath = path.join(tmpDir, 'constants.js');
+    fs.writeFileSync(
+      cPath,
+      "export const OFFICIAL_CLI = {\n  cliPackage: '@flop-labs/cli@0.11.0',\n  sdkPackage: '@flop-labs/sdk@0.15.1',\n  pythonSdkPackage: 'flop-sdk==0.7.0',\n};\n"
+    );
+    const changes = syncOfficialPinsInConstants(cPath, { cliLatest: '0.11.1', sdkLatest: '0.16.0', pythonSdkLatest: '0.7.1' });
+    assert.equal(changes.length, 3);
+    const updated = fs.readFileSync(cPath, 'utf8');
+    assert.match(updated, /@flop-labs\/cli@0\.11\.1/);
+    assert.match(updated, /@flop-labs\/sdk@0\.16\.0/);
+    assert.match(updated, /flop-sdk==0\.7\.1/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.14\.1/);
+  assert.match(ver, /flop-kit v1\.15\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

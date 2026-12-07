@@ -4,10 +4,10 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Version v1.14.1](https://img.shields.io/badge/version-v1.14.1-06b6d4?style=flat-square)
+![Version v1.15.0](https://img.shields.io/badge/version-v1.15.0-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20packages-22d3ee?style=flat-square)
-![Tests 16/16](https://img.shields.io/badge/tests-16%2F16%20passing-10b981?style=flat-square)
+![Tests 17/17](https://img.shields.io/badge/tests-17%2F17%20passing-10b981?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 ![Languages: EN / TR](https://img.shields.io/badge/i18n-EN%20%2F%20TR-c084fc?style=flat-square)
 
@@ -15,7 +15,7 @@
 
 ## Why `flop-kit` Is Different
 
-Most testnet setup scripts are opaque wrappers with dozens of external dependencies and outdated commands. `flop-kit` is engineered from scratch around the **official Flop Labs documentation** (`docs.flop.network`, `flop.network/llms.txt`, and `@flop-labs/cli@0.11.0` / `@flop-labs/sdk@0.15.1`):
+Most testnet setup scripts are opaque wrappers with dozens of external dependencies and outdated commands. `flop-kit` is engineered from scratch around the **official Flop Labs documentation** (`docs.flop.network`, `flop.network/llms.txt`, and `@flop-labs/cli@0.11.1` / `@flop-labs/sdk@0.16.0`):
 
 * **0 External Dependencies:** Pure modern Node.js ESM (`"dependencies": {}`). No `npm install`, no Python `venv` headaches, zero supply-chain risk — every line is auditable in minutes.
 * **Live Scored Agent Voucher Autopilot (`v1.8.0` – `v1.9.1`):** Discovers live verified Testnet miners via `chat.flop.network/api/miner-relay` (plus `mailbox.testnet.flop.network/api/session-offers` and Testnet broker/gateway fallbacks), verifies Testnet genesis with `POST /session/info-proof` before opening a channel, rotates across live miners (auto-skipping errored/busy miners), and uses a built-in ephemeral `127.0.0.1` loopback `/session/*` forwarder to settle cooperative channels 1:1 into finalized **Agent Vouchers** on `v1014042`.
@@ -24,7 +24,8 @@ Most testnet setup scripts are opaque wrappers with dozens of external dependenc
 * **Polite Daily `+10 $FLOP` Signed Faucet Claim (`claim` + `v1.9.1` backoff):** Implements the official `flop-faucet-agent/v1` signed flow (`/v1/testnet/agent-claims`) with genesis verification, `agent_spend_missing` rollover unlock, 20-minute poll spacing, and 35-minute `HTTP 429` rate-limit backoff.
 * **Live Testnet Gateway, Mailbox & Voucher Telemetry:** Queries `gateway.testnet.flop.network` (`/health`, `/v1/models`), `testnet.flopscan.io` finalized Agent Vouchers, and `faucet.flop.network` (`/chain`, `/limits`) across `status`, `autopilot`, `watcher`, and `dashboard`.
 * **Encrypted Ed25519 `did:key` & TechnoCore Chat Client (`did`, `technocore`, `v1.13.0`):** Zero-dependency W3C `did:key:z6Mk...` generator + full TechnoCore (`https://technocore.chat`) signed client: publishes sharded DID profile notes (`/kv/did-<shard>/<key>`), claims ownable `d-<room>` channels via signed KV writes, posts canonical Ed25519-signed messages (`POST /r/<room>`), and supports periodic authentic FLOP Testnet telemetry heartbeats (`flop-kit technocore heartbeat`).
-* **Dual Interface (TUI + Local Web Dashboard):** Keyboard-driven ANSI **Terminal Cockpit** + local-only **Mission Control Web UI** (`127.0.0.1:4141`) with live telemetry, 3:1 unlock simulator, and anti-phishing verifier.
+* **Automated Weekly Public Telemetry Reports (`report`, `v1.15.0`):** Generates privacy-audited weekly FLOP Testnet snapshots (`reports/weekly-YYYY-Www.md` + `reports/latest.md`) including 7-day `NextFeeMultiplier` gas percentiles (`--from-journal`), gateway models/miners, faucet & sponsorship quotas, and optional `--sync-pins --git-push` via a scoped per-repo SSH deploy key (refuses writes if any secret, IPv4, or SS58 address is detected).
+* **Dual Interface (TUI + Web Dashboard):** Keyboard-driven ANSI **Terminal Cockpit** + local-only **Mission Control Web UI** (`127.0.0.1:4141`) with live telemetry, 3:1 unlock simulator, and anti-phishing verifier.
 
 ---
 
