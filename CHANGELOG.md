@@ -2,6 +2,12 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.15.1] - 2026-12-07
+
+### Fixed
+- Aligned `needsRefillUrgently` balance floor in `src/modules/autopilot.js` with the `1.5×` dynamic gas headroom (`minBalanceFlop + max(0.0825, 1.5*estGas) + 0.015`, `10m` refill cadence) so wallets sitting at the exact reserve floor (`~0.32 FLOP`) poll twice as fast for `+10 FLOP` refill openings during `503 faucet_busy` congestion.
+- Persisted `status: 'http_429'` / `httpStatus: 429` into claim state when `submitSignedTestnetClaim()` throws an edge `HTTP 429 Too Many Requests` error, ensuring the polite 35-minute rate-limit backoff always triggers cleanly.
+
 ## [1.15.0] - 2026-12-07
 
 ### Added

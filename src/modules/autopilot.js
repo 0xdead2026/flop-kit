@@ -1125,12 +1125,14 @@ export async function runAutopilot(lang = 'en', options = {}) {
         fetchFeeMultiplier('testnet'),
       ]);
 
-      // When waiting at gas reserve, poll faucet every 8m (vs 20m while flush) to capture +10 FLOP faster without hitting 429
-      const needsRefillUrgently = Boolean(balance?.ok && balance.freeFlop < minBalanceFlop + 0.065);
+      // When waiting at gas reserve (including 1.5x live gas headroom), poll faucet every 10m (vs 20m while flush) to capture +10 FLOP faster without tripping 429
+      const liveHeadroom = feeInfo?.ok ? Number((feeInfo.estimatedGasFlop * 1.5).toFixed(4)) : 0.0825;
+      const liveReserveFloor = minBalanceFlop + Math.max(0.0825, liveHeadroom) + 0.015;
+      const needsRefillUrgently = Boolean(balance?.ok && balance.freeFlop < liveReserveFloor);
       const faucetProbeGate = walletReady && keystoreAddress
         ? shouldProbeFaucet({
             savedState: initialClaimState,
-            minIntervalMinutes: needsRefillUrgently ? 8 : 20,
+            minIntervalMinutes: needsRefillUrgently ? 10 : 20,
           })
         : { probe: true, reason: 'monitor_mode' };
 
@@ -1428,7 +1430,21 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 );
               }
             } catch (err) {
-              console.log(`[${ts()}] [CLAIM-ERR] ${err?.message || err}`);
+              const errMsg = err?.message || String(err);
+              if (/\b429\b|too many requests/i.test(errMsg)) {
+                const curClaim = loadSavedClaimState(keystoreAddress) || {
+                  network: 'testnet',
+                  address: keystoreAddress,
+                };
+                saveClaimState(keystoreAddress, {
+                  ...curClaim,
+                  httpStatus: 429,
+                  status: 'http_429',
+                  lastFaucetProbeAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                });
+              }
+              console.log(`[${ts()}] [CLAIM-ERR] ${errMsg}`);
             }
           }
         }
