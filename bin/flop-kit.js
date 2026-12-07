@@ -39,6 +39,8 @@ export function parseArgs(argv) {
     autoPullRepo: false,
     interval: 15,
     port: 4141,
+    host: '127.0.0.1',
+    authEnv: null,
     role: null,
     amount: null,
     keystore: null,
@@ -77,6 +79,8 @@ export function parseArgs(argv) {
     else if (a.startsWith('--lang=')) flags.lang = a.split('=')[1];
     else if (a === '--interval') flags.interval = Number(args[++i]) || 15;
     else if (a === '--port') flags.port = Number(args[++i]) || 4141;
+    else if (a === '--host') flags.host = args[++i] || '127.0.0.1';
+    else if (a === '--auth-env') flags.authEnv = args[++i];
     else if (a === '--role') flags.role = args[++i];
     else if (a === '--amount') flags.amount = Number(args[++i]);
     else if (a === '--keystore') flags.keystore = args[++i];
@@ -147,7 +151,9 @@ function printHelp(lang) {
     '  --auto-upgrade-cli        Allow watcher to smoke-test and upgrade @flop-labs/cli pin',
     '  --auto-pull-repo          Allow watcher to fast-forward clean git main and verify tests',
     '  --env-file <path>         EnvironmentFile written by watcher for FLOP_CLI_PACKAGE',
-    '  --port <port>             Localhost port for dashboard (default: 4141)',
+    '  --port <port>             Port for Mission Control dashboard (default: 4141)',
+    '  --host <ip>               Bind host for dashboard (default: 127.0.0.1; use 0.0.0.0 on VPS)',
+    '  --auth-env <VAR>          Optional env var with user:pass for HTTP Basic Auth on dashboard',
     '  --version, -v             Print version',
     '  --help, -h                Show this help',
   ];
@@ -247,7 +253,11 @@ async function main() {
   } else if (command === 'verify') {
     await runVerifyModule(lang, { url: rest[0] || '', json: flags.json });
   } else if (command === 'dashboard' || command === 'ui') {
-    await runDashboard(lang, { port: flags.port });
+    await runDashboard(lang, {
+      port: flags.port,
+      host: flags.host,
+      authEnv: flags.authEnv,
+    });
   } else if (command === 'preview') {
     await renderStaticPreview(lang);
   } else {

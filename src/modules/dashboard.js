@@ -5,6 +5,7 @@
  * unlock simulator, command builder, and anti-phishing verifier directly from
  * Node's built-in http module.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -493,7 +494,7 @@ export function renderDashboardHtml() {
       <p id="subtitle">Zero-Dependency FLOP Network Testnet Cockpit &amp; Live Agent Portfolio</p>
     </div>
     <div class="pills">
-      <span class="pill green">0 Dependencies · Local 127.0.0.1</span>
+      <span class="pill green">0 Dependencies · Read-Only Live</span>
       <a class="pill warn" href="/terminal">Terminal View</a>
       <button class="pill" id="refreshBtn">↻ Refresh</button>
       <a class="pill" href="${escapeHtml(BRANDING.repoUrl)}" target="_blank" rel="noreferrer">GitHub</a>
@@ -1089,63 +1090,138 @@ loadLive();
 </html>`;
 }
 
-export function createDashboardServer(lang = 'en') {
+function checkBasicAuth(authHeader, expectedCreds) {
+  if (!expectedCreds) return true;
+  if (!authHeader || !String(authHeader).startsWith('Basic ')) return false;
+  try {
+    const provided = Buffer.from(String(authHeader).slice(6).trim(), 'base64');
+    const expected = Buffer.from(String(expectedCreds), 'utf8');
+    if (provided.length !== expected.length) return false;
+    return crypto.timingSafeEqual(provided, expected);
+  } catch {
+    return false;
+  }
+}
+
+export function createDashboardServer(lang = 'en', options = {}) {
+  const cacheTtlMs = Math.max(0, Number(options.cacheTtlMs ?? 15000));
+  const basicAuthCreds = options.basicAuthCreds || '';
+  const isRemote = Boolean(options.isRemote);
+  let telemetryCache = { ts: 0, data: null };
+  const walletCache = new Map();
+
+  const secHeaders = {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'X-Robots-Tag': 'noindex, nofollow',
+  };
+
   return http.createServer(async (req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Read-only dashboard: GET only' }));
+      return;
+    }
+
+    if (basicAuthCreds && !checkBasicAuth(req.headers.authorization, basicAuthCreds)) {
+      res.writeHead(401, {
+        ...secHeaders,
+        'WWW-Authenticate': 'Basic realm="flop-kit Mission Control"',
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
+      res.end('Authentication required');
+      return;
+    }
+
     const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
 
     if (parsedUrl.pathname === '/api/wallet') {
       const explicitAddr = parsedUrl.searchParams.get('address') || '';
-      const data = await fetchWalletPortfolio(explicitAddr || null);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      const cacheKey = SS58_RE.test(explicitAddr.trim()) ? explicitAddr.trim() : '__default__';
+      const now = Date.now();
+      const cached = walletCache.get(cacheKey);
+      let data;
+      if (cacheTtlMs > 0 && cached && now - cached.ts < cacheTtlMs) {
+        data = cached.data;
+      } else {
+        data = await fetchWalletPortfolio(explicitAddr || null);
+        if (walletCache.size > 32) walletCache.clear();
+        walletCache.set(cacheKey, { ts: now, data });
+      }
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(data));
       return;
     }
 
     if (parsedUrl.pathname === '/api/telemetry') {
-      const data = await fetchFullTelemetry();
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      const now = Date.now();
+      let data;
+      if (cacheTtlMs > 0 && telemetryCache.data && now - telemetryCache.ts < cacheTtlMs) {
+        data = telemetryCache.data;
+      } else {
+        data = await fetchFullTelemetry();
+        telemetryCache = { ts: now, data };
+      }
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(data));
       return;
     }
 
     if (parsedUrl.pathname === '/api/doctor') {
       const rep = collectSystemReport();
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(rep));
+      const body = isRemote
+        ? {
+            node: rep.node,
+            hardware: {
+              cpuCores: rep.hardware.cpuCores,
+              ramGb: rep.hardware.ramGb,
+              freeDiskGb: null,
+              gpus: [],
+            },
+            roles: rep.roles,
+            mode: 'remote-read-only',
+          }
+        : rep;
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(body));
       return;
     }
 
     if (parsedUrl.pathname === '/api/verify') {
       const target = parsedUrl.searchParams.get('url') || '';
       const result = classifyUrl(target);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(result));
       return;
     }
 
     if (parsedUrl.pathname === '/terminal') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'text/html; charset=utf-8' });
       res.end(renderTerminalShowcaseHtml());
       return;
     }
 
     if (parsedUrl.pathname === '/' || parsedUrl.pathname === '/index.html') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { ...secHeaders, 'Content-Type': 'text/html; charset=utf-8' });
       res.end(renderDashboardHtml());
       return;
     }
 
-    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(404, { ...secHeaders, 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: 'Not found' }));
   });
 }
 
 export async function runDashboard(lang = 'en', options = {}) {
   const port = Number(options.port) || 4141;
-  const host = '127.0.0.1';
+  const host = String(options.host || '127.0.0.1').trim() || '127.0.0.1';
+  const isRemote = host !== '127.0.0.1' && host !== '::1' && host !== 'localhost';
+  const authEnvName = options.authEnv ? String(options.authEnv).trim() : '';
+  const basicAuthCreds = authEnvName ? String(process.env[authEnvName] || '').trim() : '';
   console.log(c.dim(t(lang, 'dashboard.starting')));
 
-  const server = createDashboardServer(lang);
+  const server = createDashboardServer(lang, { isRemote, basicAuthCreds });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1159,11 +1235,15 @@ export async function runDashboard(lang = 'en', options = {}) {
   console.log('');
   console.log(
     drawBox(
-      'FLOP-KIT LOCAL MISSION CONTROL',
+      isRemote ? 'FLOP-KIT 24/7 MISSION CONTROL (READ-ONLY)' : 'FLOP-KIT LOCAL MISSION CONTROL',
       [
         c.brightGreen(t(lang, 'dashboard.running', { url })),
         c.gray(t(lang, 'dashboard.hint')),
-        c.gray('Bound strictly to 127.0.0.1 (local machine only — never exposed externally).'),
+        isRemote
+          ? c.yellow(
+              `Bound to ${host} (read-only · 15s cache · auth=${basicAuthCreds ? 'Basic Auth ON' : 'public read-only'}).`
+            )
+          : c.gray('Bound strictly to 127.0.0.1 (local machine only — never exposed externally).'),
       ],
       { borderColor: c.cyan }
     )

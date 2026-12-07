@@ -232,11 +232,34 @@ test('Local Mission Control dashboard serves HTML, /api/doctor, and /api/verify 
 
     const verRes = await fetch(`http://127.0.0.1:${port}/api/verify?url=${encodeURIComponent('https://discord.gg/fake')}`);
     assert.equal(verRes.status, 200);
+    assert.equal(verRes.headers.get('x-robots-tag'), 'noindex, nofollow');
     const ver = await verRes.json();
     assert.equal(ver.status, 'scam_channel');
+
+    const postRes = await fetch(`http://127.0.0.1:${port}/api/verify`, { method: 'POST' });
+    assert.equal(postRes.status, 405);
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
+  }
+
+  // Optional Basic Auth guard and remote-mode doctor redaction
+  const authServer = createDashboardServer('en', { isRemote: true, basicAuthCreds: 'admin:secret42' });
+  await new Promise((resolve) => authServer.listen(0, '127.0.0.1', resolve));
+  const authPort = authServer.address().port;
+  try {
+    const unauth = await fetch(`http://127.0.0.1:${authPort}/api/doctor`);
+    assert.equal(unauth.status, 401);
+    const authed = await fetch(`http://127.0.0.1:${authPort}/api/doctor`, {
+      headers: { Authorization: 'Basic ' + Buffer.from('admin:secret42').toString('base64') },
+    });
+    assert.equal(authed.status, 200);
+    const body = await authed.json();
+    assert.equal(body.mode, 'remote-read-only');
+    assert.equal(body.hardware.freeDiskGb, null);
+  } finally {
+    authServer.closeAllConnections?.();
+    await new Promise((resolve) => authServer.close(resolve));
   }
 });
 
@@ -794,7 +817,7 @@ test('Dashboard account ledger reconciles faucet batchAll claims, vouchers, gas 
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.14\.0/);
+  assert.match(ver, /flop-kit v1\.14\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

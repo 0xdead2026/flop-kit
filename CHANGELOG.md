@@ -2,6 +2,12 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.14.1] - 2026-12-07
+
+### Added
+- **24/7 VPS Read-Only Dashboard Hosting (`--host`, `--auth-env`):** Added opt-in `--host <ip>` (defaults strictly to `127.0.0.1`) and optional HTTP Basic Auth (`--auth-env <VAR>` using `crypto.timingSafeEqual`) to `flop-kit dashboard`.
+- Added 15-second in-memory caching for `/api/wallet` and `/api/telemetry`, strict `GET`/`HEAD` read-only enforcement (`405` for writes), `X-Robots-Tag: noindex, nofollow`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and minimized `/api/doctor` disk/GPU output when bound to a non-loopback host.
+
 ## [1.14.0] - 2026-12-06
 
 ### Added
