@@ -2,6 +2,11 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.16.1] - 2026-12-08
+
+### Fixed
+- Decoded `0x`-prefixed hex `u128` `escrow` values and `openedAt + sla.maxDuration` expiry blocks directly from runtime `v1014049` `computeChannel.channels` SCALE JSON in `src/modules/refund.js`.
+
 ## [1.16.0] - 2026-12-08
 
 ### Added

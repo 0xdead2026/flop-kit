@@ -4,7 +4,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-![Version v1.16.0](https://img.shields.io/badge/version-v1.16.0-06b6d4?style=flat-square)
+![Version v1.16.1](https://img.shields.io/badge/version-v1.16.1-06b6d4?style=flat-square)
 ![Node.js >= 20](https://img.shields.io/badge/Node.js-%3E%3D20%20(CLI%2022%2B)-339933?style=flat-square&logo=node.js&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20packages-22d3ee?style=flat-square)
 ![Tests 18/18](https://img.shields.io/badge/tests-18%2F18%20passing-10b981?style=flat-square)

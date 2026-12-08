@@ -35,8 +35,9 @@ function parseBigIntSafe(val) {
   const s = String(val ?? '0')
     .replace(/,/g, '')
     .trim();
-  if (!/^[0-9]+$/.test(s)) return 0n;
-  return BigInt(s);
+  if (/^0x[0-9a-fA-F]+$/.test(s)) return BigInt(s);
+  if (/^[0-9]+$/.test(s)) return BigInt(s);
+  return 0n;
 }
 
 export function estimateTimeoutFeeFlop(multiplier = 1) {
@@ -117,9 +118,18 @@ export function parseExpiresBlockFromChannelJson(channelJson) {
     channelJson.deadline ??
     channelJson.timeoutBlock ??
     channelJson.expireAt;
-  if (raw === undefined || raw === null) return null;
-  const num = Number(String(raw).replace(/,/g, '').trim());
-  return Number.isFinite(num) ? num : null;
+  if (raw !== undefined && raw !== null) {
+    const num = Number(String(raw).replace(/,/g, '').trim());
+    if (Number.isFinite(num)) return num;
+  }
+  const openedAt = channelJson.openedAt;
+  const maxDur = channelJson.sla?.maxDuration;
+  if (openedAt !== undefined && openedAt !== null && maxDur !== undefined && maxDur !== null) {
+    const o = Number(String(openedAt).replace(/,/g, '').trim());
+    const d = Number(String(maxDur).replace(/,/g, '').trim());
+    if (Number.isFinite(o) && Number.isFinite(d)) return o + d;
+  }
+  return null;
 }
 
 export function isChannelStatusOpen(channelHumanOrJson) {
@@ -317,11 +327,12 @@ const { cryptoWaitReady } = require('@polkadot/util-crypto');
 const cfg = JSON.parse(process.env.FLOP_REFUND_CFG);
 const parseBig = (v) => {
   const s = String(v ?? '0').replace(/,/g, '').trim();
+  if (/^0x[0-9a-fA-F]+$/.test(s)) return BigInt(s);
   return /^[0-9]+$/.test(s) ? BigInt(s) : 0n;
 };
 const parseDep = (j) => {
   if (!j || typeof j !== 'object') return 0;
-  for (const raw of [j.deposit, j.escrow, j.escrowAmount, j.maxCost, j.locked, j.amount]) {
+  for (const raw of [j.escrow, j.deposit, j.escrowAmount, j.maxCost, j.locked, j.amount]) {
     if (raw !== undefined && raw !== null) {
       const b = parseBig(raw);
       if (b > 0n) return Number(b) / 1e18;
@@ -332,9 +343,16 @@ const parseDep = (j) => {
 const parseExp = (j) => {
   if (!j || typeof j !== 'object') return null;
   const raw = j.expiresAt ?? j.expiryBlock ?? j.deadline ?? j.timeoutBlock ?? j.expireAt;
-  if (raw === undefined || raw === null) return null;
-  const n = Number(String(raw).replace(/,/g, '').trim());
-  return Number.isFinite(n) ? n : null;
+  if (raw !== undefined && raw !== null) {
+    const n = Number(String(raw).replace(/,/g, '').trim());
+    if (Number.isFinite(n)) return n;
+  }
+  if (j.openedAt != null && j.sla && j.sla.maxDuration != null) {
+    const o = Number(String(j.openedAt).replace(/,/g, '').trim());
+    const d = Number(String(j.sla.maxDuration).replace(/,/g, '').trim());
+    if (Number.isFinite(o) && Number.isFinite(d)) return o + d;
+  }
+  return null;
 };
 const isOpenStatus = (h, j) => {
   const st = (h && (h.status ?? h.state)) ?? (j && (j.status ?? j.state));

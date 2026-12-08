@@ -59,6 +59,7 @@ import {
   extractUnclosedCandidateTxs,
   isChannelStatusOpen,
   parseDepositFlopFromChannelJson,
+  parseExpiresBlockFromChannelJson,
 } from '../src/modules/refund.js';
 import {
   assertNoSensitiveData,
@@ -900,7 +901,10 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
     cidA
   );
   assert.equal(parseDepositFlopFromChannelJson({ deposit: '250000000000000000' }), 0.25);
+  assert.equal(parseDepositFlopFromChannelJson({ escrow: '0x0000000000000000002386f26fc10000' }), 0.01);
+  assert.equal(parseExpiresBlockFromChannelJson({ openedAt: 621173, sla: { maxDuration: 1200 } }), 622373);
   assert.equal(isChannelStatusOpen({ status: 'Open' }), true);
+  assert.equal(isChannelStatusOpen({ state: { open: null } }), true);
   assert.equal(isChannelStatusOpen({ status: 'Settled' }), false);
 
   // Profitable 0.25 FLOP expired channel at 0.014 FLOP gas -> eligible (+0.236 FLOP net)
@@ -965,7 +969,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.16\.0/);
+  assert.match(ver, /flop-kit v1\.16\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
