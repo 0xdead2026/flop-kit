@@ -2,6 +2,15 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.16.0] - 2026-12-08
+
+### Added
+- **Expired Compute Channel Escrow Scanner & Auto-Refunder (`flop-kit refund`):**
+  - Added `src/modules/refund.js` (zero external npm dependencies; reuses the locally cached official `@flop-labs/cli` `@polkadot/api` bundle for on-chain queries/signing).
+  - Pre-flight live `TransactionPayment.NextFeeMultiplier` gas check (`--max-fee-flop`, default `0.10` FLOP) + fast skip when `opens - timeouts <= finalizedVoucherMints`.
+  - Strict profitability guard (`evaluateChannelRefund`): requires `Open` status, expired block, matching agent address, `fee <= maxFeeFlop`, `net >= minNetFlop` (`0.01`), and `deposit >= 1.25× fee` — skipping dust channels (e.g. `0.01 FLOP` when timeout gas is `0.014 FLOP`).
+  - Supports dry-run inspection (default), `--execute` for automated `computeChannel.timeout`, and `--channel <0x...>` targeted refunds.
+
 ## [1.15.1] - 2026-12-07
 
 ### Fixed

@@ -53,6 +53,14 @@ import {
 } from '../src/modules/technocore.js';
 import { formatObservationReceipt } from '../src/modules/validator.js';
 import {
+  estimateTimeoutFeeFlop,
+  evaluateChannelRefund,
+  extractChannelIdFromTxDetail,
+  extractUnclosedCandidateTxs,
+  isChannelStatusOpen,
+  parseDepositFlopFromChannelJson,
+} from '../src/modules/refund.js';
+import {
   assertNoSensitiveData,
   computeGasStats,
   getIsoWeekLabel,
@@ -870,9 +878,94 @@ test('Weekly telemetry report generator computes gas percentiles, enforces priva
   }
 });
 
+test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap, and profitability', () => {
+  assert.equal(estimateTimeoutFeeFlop(1), 0.014);
+  assert.equal(estimateTimeoutFeeFlop(10), 0.14);
+
+  const cidA = '0x' + 'a'.repeat(64);
+  const cidB = '0x' + 'b'.repeat(64);
+  const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
+  const { openTxs, timedOutIds } = extractUnclosedCandidateTxs(
+    [
+      { hash: '0x1', success: true, section: 'computeChannel', method: 'openChannelWithProfiledOffer', sender: addr },
+      { hash: '0x2', success: false, section: 'computeChannel', method: 'openChannelWithProfiledOffer', sender: addr },
+      { hash: '0x3', success: true, section: 'computeChannel', method: 'timeout', params: [cidB] },
+    ],
+    addr
+  );
+  assert.equal(openTxs.length, 1);
+  assert.equal(timedOutIds.has(cidB), true);
+  assert.equal(
+    extractChannelIdFromTxDetail({ events: [{ section: 'computeChannel', data: { channelId: cidA } }] }),
+    cidA
+  );
+  assert.equal(parseDepositFlopFromChannelJson({ deposit: '250000000000000000' }), 0.25);
+  assert.equal(isChannelStatusOpen({ status: 'Open' }), true);
+  assert.equal(isChannelStatusOpen({ status: 'Settled' }), false);
+
+  // Profitable 0.25 FLOP expired channel at 0.014 FLOP gas -> eligible (+0.236 FLOP net)
+  const ok = evaluateChannelRefund({
+    channelId: cidA,
+    agent: addr,
+    expectedAgent: addr,
+    isOpen: true,
+    depositFlop: 0.25,
+    expiresAtBlock: 680000,
+    currentBlock: 1118324,
+    feeFlop: 0.014,
+  });
+  assert.equal(ok.eligible, true);
+  assert.equal(ok.netFlop, 0.236);
+
+  // Unprofitable 0.01 FLOP dust channel at 0.014 FLOP gas -> safely skipped
+  const dust = evaluateChannelRefund({
+    channelId: cidA,
+    agent: addr,
+    expectedAgent: addr,
+    isOpen: true,
+    depositFlop: 0.01,
+    expiresAtBlock: 620000,
+    currentBlock: 1118324,
+    feeFlop: 0.014,
+  });
+  assert.equal(dust.eligible, false);
+  assert.match(dust.reason, /^unprofitable_dust/);
+
+  // Non-expired channel -> safely skipped
+  assert.equal(
+    evaluateChannelRefund({
+      channelId: cidA,
+      agent: addr,
+      expectedAgent: addr,
+      isOpen: true,
+      depositFlop: 1.0,
+      expiresAtBlock: 1200000,
+      currentBlock: 1118324,
+      feeFlop: 0.014,
+    }).eligible,
+    false
+  );
+
+  // High gas fee -> safely skipped
+  assert.equal(
+    evaluateChannelRefund({
+      channelId: cidA,
+      agent: addr,
+      expectedAgent: addr,
+      isOpen: true,
+      depositFlop: 0.25,
+      expiresAtBlock: 680000,
+      currentBlock: 1118324,
+      feeFlop: 0.26,
+      maxFeeFlop: 0.1,
+    }).eligible,
+    false
+  );
+});
+
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.15\.1/);
+  assert.match(ver, /flop-kit v1\.16\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

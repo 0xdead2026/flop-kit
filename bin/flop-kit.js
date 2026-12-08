@@ -14,6 +14,7 @@ import { runDashboard } from '../src/modules/dashboard.js';
 import { runDidModule } from '../src/modules/did.js';
 import { runDoctor } from '../src/modules/doctor.js';
 import { runMinerModule } from '../src/modules/miner.js';
+import { runRefundModule } from '../src/modules/refund.js';
 import { runReportModule } from '../src/modules/report.js';
 import { runStatus } from '../src/modules/status.js';
 import { runTechnoCoreModule } from '../src/modules/technocore.js';
@@ -43,6 +44,9 @@ export function parseArgs(argv) {
     fromJournal: false,
     syncPins: false,
     since: null,
+    execute: false,
+    minNetFlop: 0.01,
+    address: null,
     interval: 15,
     port: 4141,
     host: '127.0.0.1',
@@ -86,6 +90,12 @@ export function parseArgs(argv) {
     else if (a === '--from-journal') flags.fromJournal = true;
     else if (a === '--sync-pins') flags.syncPins = true;
     else if (a === '--since') flags.since = args[++i];
+    else if (a === '--execute') flags.execute = true;
+    else if (a === '--address') flags.address = args[++i];
+    else if (a === '--min-net-flop') {
+      const v = Number(args[++i]);
+      if (Number.isFinite(v) && v >= 0) flags.minNetFlop = v;
+    }
     else if (a === '--lang' || a === '-l') flags.lang = args[++i];
     else if (a.startsWith('--lang=')) flags.lang = a.split('=')[1];
     else if (a === '--interval') flags.interval = Number(args[++i]) || 15;
@@ -140,6 +150,7 @@ function printHelp(lang) {
     `  ${c.cyan('did')}           ${isTr ? 'Şifreli Ed25519 did:key kimliği oluştur / incele (--create | --json)' : 'Create / inspect encrypted Ed25519 did:key identity (--create | --json)'}`,
     `  ${c.cyan('technocore')}    ${isTr ? 'TechnoCore Chat imzalı DID istemcisi (status | publish | claim-room | say | read | heartbeat)' : 'TechnoCore Chat signed DID client (status | publish | claim-room | say | read | heartbeat)'}`,
     `  ${c.cyan('report')}        ${isTr ? 'Haftalık herkese açık Testnet telemetri raporu (--write | --from-journal | --sync-pins | --git-push)' : 'Weekly public Testnet telemetry report (--write | --from-journal | --sync-pins | --git-push)'}`,
+    `  ${c.cyan('refund')}        ${isTr ? 'Süresi dolmuş compute kanallarından kârlı $FLOP escrow iadesi (--execute | --max-fee-flop)' : 'Scan & profitably refund expired computeChannel escrows (--execute | --max-fee-flop)'}`,
     `  ${c.cyan('watch')}         ${isTr ? 'Aktivasyon takipçisi (runtime yükseltme & faucet alarmı)' : 'Activation sniper (watch runtime upgrade & faucet switch)'}`,
     `  ${c.cyan('autopilot')}     ${isTr ? '7/24 VPS servisi: günlük 10 $FLOP claim + otomatik voucher harcaması' : '24/7 VPS daemon: daily 10 $FLOP claim + continuous voucher auto-spend'}`,
     `  ${c.cyan('watcher')}       ${isTr ? '7/24 VPS bekçisi: yeni CLI/SDK, runtime & bakiye takibi + oto-güncelleme' : '24/7 VPS watcher: npm CLI/SDK, runtime & balance tracker + auto-upgrade'}`,
@@ -222,6 +233,17 @@ async function main() {
       note: flags.note,
       limit: flags.limit,
       passwordEnv: flags.passwordEnv,
+      json: flags.json,
+    });
+  } else if (command === 'refund') {
+    await runRefundModule(lang, {
+      keystore: flags.keystore,
+      passwordEnv: flags.passwordEnv,
+      address: flags.address,
+      channel: flags.channel || rest[0] || null,
+      execute: flags.execute,
+      maxFeeFlop: flags.maxFeeFlop === 0.25 ? 0.1 : flags.maxFeeFlop,
+      minNetFlop: flags.minNetFlop,
       json: flags.json,
     });
   } else if (command === 'report') {
