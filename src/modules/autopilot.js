@@ -77,6 +77,35 @@ export function isAgentFaucetReady(health) {
   );
 }
 
+export function parseServerRetryUntilMs(responseBody, nowMs = Date.now()) {
+  if (!responseBody || typeof responseBody !== 'object') return null;
+  const iso = responseBody.details?.nextEligibleAt || responseBody.nextEligibleAt || null;
+  if (iso) {
+    const parsed = Date.parse(iso);
+    if (Number.isFinite(parsed) && parsed > nowMs) return parsed;
+  }
+  const sec = Number(responseBody.retryAfterSeconds ?? responseBody.details?.retryAfterSeconds);
+  if (Number.isFinite(sec) && sec > 0) return nowMs + Math.ceil(sec * 1000);
+  const msg = String(responseBody.error || responseBody.message || '');
+  const minMatch = msg.match(/retry in\s+([0-9]+)\s*min/i);
+  if (minMatch) return nowMs + Number(minMatch[1]) * 60_000;
+  const secMatch = msg.match(/retry in\s+([0-9]+)\s*s(?:ec)?/i);
+  if (secMatch) return nowMs + Number(secMatch[1]) * 1000;
+  return null;
+}
+
+function resolveCooldownUntilMs(savedState, isServerCooldown) {
+  if (isServerCooldown && savedState?.nextEligibleAt) {
+    const exact = Date.parse(savedState.nextEligibleAt);
+    if (Number.isFinite(exact)) return exact;
+  }
+  const refIso = isServerCooldown
+    ? savedState?.updatedAt || ''
+    : savedState?.lastGrantAt || savedState?.updatedAt || '';
+  const refMs = Date.parse(refIso);
+  return Number.isFinite(refMs) ? refMs + COOLDOWN_MS : null;
+}
+
 export function shouldAttemptAutoClaim({ health, faucet, savedState, nowMs = Date.now() }) {
   if (!isAgentFaucetReady(health)) {
     return {
@@ -116,12 +145,9 @@ export function shouldAttemptAutoClaim({ health, faucet, savedState, nowMs = Dat
   const isServerCooldown = cooldownStatuses.has(savedState?.status);
 
   if (isGrantCooldown || isServerCooldown) {
-    const refIso = isGrantCooldown
-      ? savedState.lastGrantAt || savedState.updatedAt || ''
-      : savedState.updatedAt || '';
-    const refMs = Date.parse(refIso);
-    if (Number.isFinite(refMs) && nowMs - refMs < COOLDOWN_MS) {
-      const hoursLeft = ((COOLDOWN_MS - (nowMs - refMs)) / 3600000).toFixed(1);
+    const untilMs = resolveCooldownUntilMs(savedState, isServerCooldown);
+    if (untilMs !== null && nowMs < untilMs) {
+      const hoursLeft = ((untilMs - nowMs) / 3600000).toFixed(1);
       return {
         attempt: false,
         reason: `cooldown_active (${hoursLeft}h left; status=${savedState.status}${savedState.txHash ? `, tx=${savedState.txHash}` : ''})`,
@@ -155,16 +181,13 @@ export function shouldProbeFaucet({
   const isServerCooldown = cooldownStatuses.has(savedState.status);
   let justCleared24hCooldown = false;
   if (isGrantCooldown || isServerCooldown) {
-    const refIso = isGrantCooldown
-      ? savedState.lastGrantAt || savedState.updatedAt || ''
-      : savedState.updatedAt || '';
-    const refMs = Date.parse(refIso);
-    if (Number.isFinite(refMs)) {
-      if (nowMs - refMs < COOLDOWN_MS) {
-        const hoursLeft = ((COOLDOWN_MS - (nowMs - refMs)) / 3600000).toFixed(1);
+    const untilMs = resolveCooldownUntilMs(savedState, isServerCooldown);
+    if (untilMs !== null) {
+      if (nowMs < untilMs) {
+        const hoursLeft = ((untilMs - nowMs) / 3600000).toFixed(1);
         return { probe: false, reason: `cooldown_active (${hoursLeft}h left)` };
       }
-      // 24h rolling window just unlocked: switch to zero-drift sniper cadence to minimize daily clock drift
+      // Cooldown window just unlocked: switch to zero-drift sniper cadence to minimize daily clock drift
       justCleared24hCooldown = true;
     }
   }
@@ -1406,8 +1429,10 @@ export async function runAutopilot(lang = 'en', options = {}) {
               const res = await submitSignedTestnetClaim({ keystorePath, password });
               const afterSaved = loadSavedClaimState(keystoreAddress);
               if (afterSaved) {
+                const retryUntilMs = res.ok ? null : parseServerRetryUntilMs(res.response);
                 saveClaimState(keystoreAddress, {
                   ...afterSaved,
+                  nextEligibleAt: retryUntilMs ? new Date(retryUntilMs).toISOString() : null,
                   lastFaucetProbeAt: new Date().toISOString(),
                   lastHealthHttp: health?.statusCode ?? null,
                 });

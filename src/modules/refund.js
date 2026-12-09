@@ -225,12 +225,24 @@ async function discoverCandidateChannelIdsFromFlopscan(address, limit = 200) {
   const listUrl = assertOfficialUrl(
     `https://testnet.flopscan.io/api/accounts/${encodeURIComponent(address)}/transactions?limit=${limit}`
   );
-  const res = await fetch(listUrl, {
-    headers: { 'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`, Accept: 'application/json' },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) {
-    throw new Error(`Flopscan transactions query failed: HTTP ${res.status}`);
+  let res = null;
+  let lastStatus = 0;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      res = await fetch(listUrl, {
+        headers: { 'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(15000),
+      });
+      lastStatus = res.status;
+      if (res.ok) break;
+      if (![502, 503, 504, 429].includes(res.status) || attempt === 3) break;
+    } catch (err) {
+      if (attempt === 3) throw err;
+    }
+    await new Promise((r) => setTimeout(r, attempt * 4000));
+  }
+  if (!res || !res.ok) {
+    throw new Error(`Flopscan transactions query failed: HTTP ${lastStatus}`);
   }
   const txs = await res.json();
   const { openTxs, timedOutIds } = extractUnclosedCandidateTxs(txs, address);

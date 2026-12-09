@@ -2,6 +2,12 @@
 
 All notable changes to `flop-kit` are documented in this file.
 
+## [1.16.2] - 2026-12-09
+
+### Fixed
+- Parsed exact server cooldown expiry (`details.nextEligibleAt`, `retryAfterSeconds`, or `retry in N min`) in `src/modules/autopilot.js` (`parseServerRetryUntilMs()`) so `ip_cooldown` / `address_cooldown` immediately resumes when the faucet says it unlocks (switching straight to `sniper_24h_due` cadence) instead of sleeping a full extra 24 hours.
+- Added 3-attempt exponential backoff retry (`4s`, `8s`) on transient Flopscan `HTTP 429/502/503/504` responses in `src/modules/refund.js`.
+
 ## [1.16.1] - 2026-12-08
 
 ### Fixed

@@ -12,6 +12,7 @@ import {
   effectiveSpendCapFlop,
   extractMailboxRelayCandidates,
   parseAccountVouchers,
+  parseServerRetryUntilMs,
   pickAgentPrompt,
   resolveActiveCliPackage,
   resolveBalanceAdjustedSpendCap,
@@ -415,6 +416,22 @@ test('Autopilot claim gate enforces health readiness, verified testnet, and 24h 
   });
   assert.equal(sniperDue.probe, true);
   assert.equal(sniperDue.reason, 'sniper_24h_due');
+
+  // Server ip_cooldown retry message ("retry in 1033 min") unlocks at exact expiry instead of oversleeping 24h
+  const parsedRetry = parseServerRetryUntilMs({ error: 'This IP funded recently; retry in 120 min' }, now);
+  assert.equal(parsedRetry, now + 120 * 60_000);
+  const ipUnlocked = shouldProbeFaucet({
+    savedState: {
+      status: 'ip_cooldown',
+      httpStatus: 429,
+      updatedAt: '2026-11-25T20:00:00Z',
+      nextEligibleAt: '2026-11-25T23:59:00Z',
+      lastFaucetProbeAt: '2026-11-25T23:00:00Z',
+    },
+    nowMs: now,
+  });
+  assert.equal(ipUnlocked.probe, true);
+  assert.equal(ipUnlocked.reason, 'sniper_24h_due');
 });
 
 test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validator work strictly', () => {
@@ -969,7 +986,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.16\.1/);
+  assert.match(ver, /flop-kit v1\.16\.2/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
