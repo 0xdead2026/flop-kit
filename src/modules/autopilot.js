@@ -162,6 +162,7 @@ export function shouldProbeFaucet({
   savedState,
   nowMs = Date.now(),
   minIntervalMinutes = 20,
+  busyIntervalMinutes = null,
   rateLimitBackoffMinutes = 35,
   sniperIntervalMinutes = 3,
 }) {
@@ -205,18 +206,36 @@ export function shouldProbeFaucet({
     }
   }
 
+  const isFaucetBusy = savedState.status === 'faucet_busy' && !isRateLimited;
+  const hasBusyInterval =
+    isFaucetBusy &&
+    busyIntervalMinutes !== null &&
+    busyIntervalMinutes !== undefined &&
+    Number.isFinite(Number(busyIntervalMinutes)) &&
+    Number(busyIntervalMinutes) > 0;
   const effectiveMinMinutes = justCleared24hCooldown
     ? Math.min(minIntervalMinutes, sniperIntervalMinutes)
-    : minIntervalMinutes;
+    : hasBusyInterval
+      ? Math.min(minIntervalMinutes, Number(busyIntervalMinutes))
+      : minIntervalMinutes;
   const lastProbeIso = savedState.lastFaucetProbeAt || (savedState.status === 'faucet_busy' ? savedState.updatedAt : '');
   const lastProbeMs = Date.parse(lastProbeIso || '');
+  const serverNextMs = isFaucetBusy && savedState.nextEligibleAt ? Date.parse(savedState.nextEligibleAt) : NaN;
   const minWaitMs = effectiveMinMinutes * 60_000;
-  if (Number.isFinite(lastProbeMs) && nowMs - lastProbeMs < minWaitMs) {
-    const minsLeft = Math.ceil((minWaitMs - (nowMs - lastProbeMs)) / 60_000);
+  const intervalWaitUntilMs = Number.isFinite(lastProbeMs) ? lastProbeMs + minWaitMs : null;
+  const waitUntilMs =
+    intervalWaitUntilMs !== null && Number.isFinite(serverNextMs)
+      ? Math.max(intervalWaitUntilMs, serverNextMs)
+      : intervalWaitUntilMs ?? (Number.isFinite(serverNextMs) ? serverNextMs : null);
+  if (waitUntilMs !== null && nowMs < waitUntilMs) {
+    const minsLeft = Math.ceil((waitUntilMs - nowMs) / 60_000);
     return { probe: false, reason: `faucet_poll_interval (${minsLeft}m left)` };
   }
 
-  return { probe: true, reason: justCleared24hCooldown ? 'sniper_24h_due' : 'due' };
+  return {
+    probe: true,
+    reason: justCleared24hCooldown ? 'sniper_24h_due' : hasBusyInterval ? 'faucet_busy_retry_due' : 'due',
+  };
 }
 
 export const AGENT_INFERENCE_PROMPTS = Object.freeze([
@@ -1148,7 +1167,9 @@ export async function runAutopilot(lang = 'en', options = {}) {
         fetchFeeMultiplier('testnet'),
       ]);
 
-      // When waiting at gas reserve (including 1.5x live gas headroom), poll faucet every 10m (vs 20m while flush) to capture +10 FLOP faster without tripping 429
+      // When waiting at gas reserve (including 1.5x live gas headroom), poll every 10m — or every 3m specifically after
+      // HTTP 503 faucet_busy (still >= 7x slower than the faucet's retryAfterSeconds=25 hint, while strictly honoring any
+      // longer server nextEligibleAt, HTTP 429 35m backoff, and ip_cooldown / address_cooldown windows).
       const liveHeadroom = feeInfo?.ok ? Number((feeInfo.estimatedGasFlop * 1.5).toFixed(4)) : 0.0825;
       const liveReserveFloor = minBalanceFlop + Math.max(0.0825, liveHeadroom) + 0.015;
       const needsRefillUrgently = Boolean(balance?.ok && balance.freeFlop < liveReserveFloor);
@@ -1156,6 +1177,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         ? shouldProbeFaucet({
             savedState: initialClaimState,
             minIntervalMinutes: needsRefillUrgently ? 10 : 20,
+            busyIntervalMinutes: needsRefillUrgently ? 3 : 10,
           })
         : { probe: true, reason: 'monitor_mode' };
 

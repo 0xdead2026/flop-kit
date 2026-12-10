@@ -404,6 +404,42 @@ test('Autopilot claim gate enforces health readiness, verified testnet, and 24h 
     }).probe,
     true
   );
+  // Faster polite retry interval on HTTP 503 faucet_busy honors longer server nextEligibleAt and never bypasses HTTP 429 backoff
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: { status: 'faucet_busy', httpStatus: 503, lastFaucetProbeAt: '2026-11-25T23:58:00Z', nextEligibleAt: '2026-11-25T23:58:25Z' },
+      minIntervalMinutes: 10,
+      busyIntervalMinutes: 3,
+      nowMs: now,
+    }).probe,
+    false
+  );
+  const busyDue = shouldProbeFaucet({
+    savedState: { status: 'faucet_busy', httpStatus: 503, lastFaucetProbeAt: '2026-11-25T23:57:00Z', nextEligibleAt: '2026-11-25T23:57:25Z' },
+    minIntervalMinutes: 10,
+    busyIntervalMinutes: 3,
+    nowMs: now,
+  });
+  assert.equal(busyDue.probe, true);
+  assert.equal(busyDue.reason, 'faucet_busy_retry_due');
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: { status: 'faucet_busy', httpStatus: 503, lastFaucetProbeAt: '2026-11-25T23:55:00Z', nextEligibleAt: '2026-11-26T00:05:00Z' },
+      minIntervalMinutes: 10,
+      busyIntervalMinutes: 3,
+      nowMs: now,
+    }).probe,
+    false
+  );
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: { status: 'http_429', httpStatus: 429, lastFaucetProbeAt: '2026-11-25T23:50:00Z' },
+      minIntervalMinutes: 10,
+      busyIntervalMinutes: 3,
+      nowMs: now,
+    }).probe,
+    false
+  );
   // Zero-drift 24h sniper switches to 3m cadence right after rolling 24h grant window clears
   const sniperDue = shouldProbeFaucet({
     savedState: {
@@ -986,7 +1022,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.16\.2/);
+  assert.match(ver, /flop-kit v1\.16\.3/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
