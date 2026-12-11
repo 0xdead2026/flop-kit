@@ -11,11 +11,13 @@ import { buildOfficialSessionCommand } from '../src/modules/agent.js';
 import {
   effectiveSpendCapFlop,
   extractMailboxRelayCandidates,
+  isFaucetRateLimitErrorMessage,
   parseAccountVouchers,
   parseServerRetryUntilMs,
   pickAgentPrompt,
   resolveActiveCliPackage,
   resolveBalanceAdjustedSpendCap,
+  resolveUrgentRefillNeeded,
   selectChatMinerRelayRoute,
   selectMailboxDirectOffer,
   shouldAttemptAutoClaim,
@@ -468,6 +470,29 @@ test('Autopilot claim gate enforces health readiness, verified testnet, and 24h 
   });
   assert.equal(ipUnlocked.probe, true);
   assert.equal(ipUnlocked.reason, 'sniper_24h_due');
+
+  // Urgent refill detection falls back to recent (<6h) cached balance on transient RPC hiccups
+  assert.equal(
+    resolveUrgentRefillNeeded({
+      balance: { ok: false },
+      spendState: { lastKnownFreeFlop: 0.3203, lastKnownBalanceAt: '2026-11-25T23:55:00Z' },
+      minBalanceFlop: 0.25,
+      nowMs: now,
+    }),
+    true
+  );
+  assert.equal(
+    resolveUrgentRefillNeeded({
+      balance: { ok: false },
+      spendState: { lastKnownFreeFlop: 0.3203, lastKnownBalanceAt: '2026-11-25T12:00:00Z' },
+      minBalanceFlop: 0.25,
+      nowMs: now,
+    }),
+    false
+  );
+  // Distinguish Testnet RPC genesis HTTP 429 from actual faucet HTTP 429
+  assert.equal(isFaucetRateLimitErrorMessage('Testnet RPC genesis check failed: HTTP 429 Too Many Requests'), false);
+  assert.equal(isFaucetRateLimitErrorMessage('HTTP 429 Too Many Requests'), true);
 });
 
 test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validator work strictly', () => {
@@ -1022,7 +1047,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.16\.3/);
+  assert.match(ver, /flop-kit v1\.16\.4/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

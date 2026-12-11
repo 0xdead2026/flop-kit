@@ -169,13 +169,29 @@ export async function submitSignedTestnetClaim({
   password,
   explicitNonce,
   forceNewNonce = false,
+  verifiedFaucet = null,
+  verifiedRpcGenesis = null,
 } = {}) {
   const expectedGenesis = NETWORKS.testnet.expectedGenesis.toLowerCase();
 
   // Step 1: Verify faucet /chain & /limits AND live Testnet RPC genesis block 0
+  // Reuse same-cycle verified snapshots supplied by autopilot to cut duplicate faucet/RPC load in half.
+  const canReuseFaucet =
+    Boolean(verifiedFaucet?.ok) &&
+    verifiedFaucet.detectedTarget === 'testnet' &&
+    verifiedFaucet.genesisVerified === true &&
+    String(verifiedFaucet.genesisHash || '').toLowerCase() === expectedGenesis &&
+    verifiedFaucet.faucetStatus === 'open';
+  const canReuseGenesis =
+    typeof verifiedRpcGenesis === 'string' &&
+    verifiedRpcGenesis.toLowerCase() === expectedGenesis;
   const [faucetProbe, rpcGenesis] = await Promise.all([
-    probeFaucetIdentity(10000),
-    jsonRpcCall(NETWORKS.testnet.rpcHttp, 'chain_getBlockHash', [0], 10000),
+    canReuseFaucet ? Promise.resolve(verifiedFaucet) : probeFaucetIdentity(10000),
+    canReuseGenesis
+      ? Promise.resolve(verifiedRpcGenesis)
+      : jsonRpcCall(NETWORKS.testnet.rpcHttp, 'chain_getBlockHash', [0], 10000).catch((err) => {
+          throw new Error(`Testnet RPC genesis check failed: ${err?.message || String(err)}`);
+        }),
   ]);
 
   if (!faucetProbe.ok || faucetProbe.detectedTarget !== 'testnet') {

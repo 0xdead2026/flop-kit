@@ -238,6 +238,31 @@ export function shouldProbeFaucet({
   };
 }
 
+export function resolveUrgentRefillNeeded({
+  balance,
+  spendState,
+  minBalanceFlop = 0.25,
+  feeInfo = null,
+  nowMs = Date.now(),
+}) {
+  const cachedFree = Number(spendState?.lastKnownFreeFlop);
+  const cachedMs = Date.parse(spendState?.lastKnownBalanceAt || '');
+  const hasFreshCache =
+    Number.isFinite(cachedFree) &&
+    Number.isFinite(cachedMs) &&
+    nowMs - cachedMs < 6 * 3600 * 1000;
+  const effectiveFree = balance?.ok ? Number(balance.freeFlop) : hasFreshCache ? cachedFree : null;
+  const liveHeadroom = feeInfo?.ok ? Number((feeInfo.estimatedGasFlop * 1.5).toFixed(4)) : 0.0825;
+  const liveReserveFloor = minBalanceFlop + Math.max(0.0825, liveHeadroom) + 0.015;
+  return effectiveFree !== null && Number.isFinite(effectiveFree) && effectiveFree < liveReserveFloor;
+}
+
+export function isFaucetRateLimitErrorMessage(errMsg) {
+  const text = String(errMsg || '');
+  if (/^Testnet RPC genesis check failed:/i.test(text)) return false;
+  return /\b429\b|too many requests/i.test(text);
+}
+
 export const AGENT_INFERENCE_PROMPTS = Object.freeze([
   'Explain in three concise bullet points how hash time-locked compute channels prevent miner non-delivery.',
   'Summarize the difference between BF16 and FP8 quantization for transformer inference throughput in 4 sentences.',
@@ -1170,9 +1195,14 @@ export async function runAutopilot(lang = 'en', options = {}) {
       // When waiting at gas reserve (including 1.5x live gas headroom), poll every 10m — or every 3m specifically after
       // HTTP 503 faucet_busy (still >= 7x slower than the faucet's retryAfterSeconds=25 hint, while strictly honoring any
       // longer server nextEligibleAt, HTTP 429 35m backoff, and ip_cooldown / address_cooldown windows).
-      const liveHeadroom = feeInfo?.ok ? Number((feeInfo.estimatedGasFlop * 1.5).toFixed(4)) : 0.0825;
-      const liveReserveFloor = minBalanceFlop + Math.max(0.0825, liveHeadroom) + 0.015;
-      const needsRefillUrgently = Boolean(balance?.ok && balance.freeFlop < liveReserveFloor);
+      // Fall back to recent (<6h) cached balance so transient RPC balance hiccups do not downgrade 3m retry back to 10m.
+      const initialSpendState = keystoreAddress ? loadSpendState(keystoreAddress) : null;
+      const needsRefillUrgently = resolveUrgentRefillNeeded({
+        balance,
+        spendState: initialSpendState,
+        minBalanceFlop,
+        feeInfo,
+      });
       const faucetProbeGate = walletReady && keystoreAddress
         ? shouldProbeFaucet({
             savedState: initialClaimState,
@@ -1448,7 +1478,12 @@ export async function runAutopilot(lang = 'en', options = {}) {
               `[${ts()}] [CLAIM-TRY] Faucet is READY — submitting signed 10 $FLOP claim for ${keystoreAddress}...`
             );
             try {
-              const res = await submitSignedTestnetClaim({ keystorePath, password });
+              const res = await submitSignedTestnetClaim({
+                keystorePath,
+                password,
+                verifiedFaucet: faucet,
+                verifiedRpcGenesis: tn?.ok && tn.genesisVerified ? tn.genesisHash : null,
+              });
               const afterSaved = loadSavedClaimState(keystoreAddress);
               if (afterSaved) {
                 const retryUntilMs = res.ok ? null : parseServerRetryUntilMs(res.response);
@@ -1478,7 +1513,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
               }
             } catch (err) {
               const errMsg = err?.message || String(err);
-              if (/\b429\b|too many requests/i.test(errMsg)) {
+              if (isFaucetRateLimitErrorMessage(errMsg)) {
                 const curClaim = loadSavedClaimState(keystoreAddress) || {
                   network: 'testnet',
                   address: keystoreAddress,
