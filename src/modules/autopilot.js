@@ -79,7 +79,12 @@ export function isAgentFaucetReady(health) {
 
 export function parseServerRetryUntilMs(responseBody, nowMs = Date.now()) {
   if (!responseBody || typeof responseBody !== 'object') return null;
-  const iso = responseBody.details?.nextEligibleAt || responseBody.nextEligibleAt || null;
+  const iso =
+    responseBody.details?.nextEligibleAt ||
+    responseBody.nextEligibleAt ||
+    responseBody.details?.nextFreeAt ||
+    responseBody.nextFreeAt ||
+    null;
   if (iso) {
     const parsed = Date.parse(iso);
     if (Number.isFinite(parsed) && parsed > nowMs) return parsed;
@@ -134,9 +139,9 @@ export function shouldAttemptAutoClaim({ health, faucet, savedState, nowMs = Dat
     };
   }
 
-  // Respect 24h cooldown if a prior claim succeeded or faucet reported ip/address cooldown
-  const cooldownStatuses = new Set(['ip_cooldown', 'address_cooldown']);
-  const successStatuses = new Set(['submitted', 'included', 'confirmed', 'completed', 'ok']);
+  // Respect 24h cooldown if a prior claim succeeded or faucet reported ip/address/agent_daily_cap cooldown
+  const cooldownStatuses = new Set(['ip_cooldown', 'address_cooldown', 'agent_daily_cap']);
+  const successStatuses = new Set(['submitted', 'included', 'finalized', 'confirmed', 'completed', 'ok']);
   const isGrantCooldown =
     savedState?.status !== 'spend_completed' &&
     savedState?.status !== 'grant_pending' &&
@@ -172,8 +177,8 @@ export function shouldProbeFaucet({
     return { probe: false, reason: `awaiting_onchain_spend (${savedState.status})` };
   }
 
-  const cooldownStatuses = new Set(['ip_cooldown', 'address_cooldown']);
-  const successStatuses = new Set(['submitted', 'included', 'confirmed', 'completed', 'ok']);
+  const cooldownStatuses = new Set(['ip_cooldown', 'address_cooldown', 'agent_daily_cap']);
+  const successStatuses = new Set(['submitted', 'included', 'finalized', 'confirmed', 'completed', 'ok']);
   const isGrantCooldown =
     savedState.status !== 'spend_completed' &&
     savedState.status !== 'grant_pending' &&

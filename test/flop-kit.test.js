@@ -32,6 +32,8 @@ import {
 } from '../src/modules/calculator.js';
 import {
   buildAgentClaimMessage,
+  buildAgentClaimPayload,
+  parseRetryAfterHeaderSeconds,
   validateClaimNonce,
 } from '../src/modules/claim.js';
 import { createDashboardServer, summarizeAccountLedger } from '../src/modules/dashboard.js';
@@ -166,7 +168,7 @@ test('Signed Testnet agent claim builder and faucet API probe parser follow offi
   );
 
   const probe = parseFaucetApiProbe(
-    { network: 'testnet', chain: 'FLOP Testnet', genesisHash: NETWORKS.testnet.expectedGenesis },
+    { network: 'testnet', chain: 'FLOP Testnet', asyncClaims: true, genesisHash: NETWORKS.testnet.expectedGenesis },
     {
       network: 'testnet',
       faucet: {
@@ -191,6 +193,20 @@ test('Signed Testnet agent claim builder and faucet API probe parser follow offi
   assert.equal(probe.agentRefillFlop, 10);
   assert.equal(probe.inferenceSpendUrl, 'https://chat.flop.network/');
   assert.equal(probe.pendingGrants, 1234);
+  assert.equal(probe.asyncClaims, true);
+  assert.deepEqual(
+    buildAgentClaimPayload({ address: '5Addr', nonce: '42', signature: '0xaa', asyncClaims: true }),
+    { address: '5Addr', nonce: '42', signature: '0xaa', async: true }
+  );
+  assert.deepEqual(
+    buildAgentClaimPayload({ address: '5Addr', nonce: '42', signature: '0xaa', asyncClaims: false }),
+    { address: '5Addr', nonce: '42', signature: '0xaa' }
+  );
+  assert.equal(parseRetryAfterHeaderSeconds('25'), 25);
+  assert.equal(
+    parseRetryAfterHeaderSeconds('Thu, 26 Nov 2026 00:00:30 GMT', Date.parse('2026-11-26T00:00:00Z')),
+    30
+  );
 });
 
 test('Validator observation receipt formats public telemetry cleanly', () => {
@@ -493,6 +509,23 @@ test('Autopilot claim gate enforces health readiness, verified testnet, and 24h 
   // Distinguish Testnet RPC genesis HTTP 429 from actual faucet HTTP 429
   assert.equal(isFaucetRateLimitErrorMessage('Testnet RPC genesis check failed: HTTP 429 Too Many Requests'), false);
   assert.equal(isFaucetRateLimitErrorMessage('HTTP 429 Too Many Requests'), true);
+  // agent_daily_cap honors details.nextEligibleAt and daily_cap reads details.nextFreeAt
+  assert.equal(
+    shouldProbeFaucet({
+      savedState: {
+        status: 'agent_daily_cap',
+        httpStatus: 429,
+        updatedAt: '2026-11-25T20:00:00Z',
+        nextEligibleAt: '2026-11-26T04:00:00Z',
+      },
+      nowMs: now,
+    }).probe,
+    false
+  );
+  assert.equal(
+    parseServerRetryUntilMs({ details: { nextFreeAt: '2026-11-26T01:00:00Z' } }, now),
+    Date.parse('2026-11-26T01:00:00Z')
+  );
 });
 
 test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validator work strictly', () => {
@@ -1047,7 +1080,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.16\.4/);
+  assert.match(ver, /flop-kit v1\.17\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

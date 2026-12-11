@@ -164,6 +164,64 @@ export async function signWithKeystore(keystorePath, password, message) {
   };
 }
 
+export function parseRetryAfterHeaderSeconds(headerValue, nowMs = Date.now()) {
+  if (headerValue === null || headerValue === undefined) return null;
+  const raw = String(headerValue).trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  const parsed = Date.parse(raw);
+  if (Number.isFinite(parsed)) return Math.max(0, Math.ceil((parsed - nowMs) / 1000));
+  return null;
+}
+
+export function buildAgentClaimPayload({ address, nonce, signature, asyncClaims = false }) {
+  return {
+    address,
+    nonce,
+    signature,
+    ...(asyncClaims === true ? { async: true } : {}),
+  };
+}
+
+function parseClaimResponseBody(rawText, res) {
+  let body;
+  try {
+    body = JSON.parse(rawText);
+  } catch {
+    body = null;
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    const isHtml = /^text\/html\b/i.test(contentType) || /^\s*</.test(String(rawText || ''));
+    if (isHtml) {
+      const ray =
+        res.headers.get('cf-ray') ||
+        String(rawText || '').match(/Ray ID:\s*(?:<[^>]+>\s*)*([a-f0-9]{16,32})\b/i)?.[1] ||
+        null;
+      const baseMsg =
+        res.status === 429
+          ? /\b1015\b/.test(String(rawText || ''))
+            ? 'Cloudflare rate limit (1015)'
+            : 'Rate limited'
+          : 'Gateway returned an HTML error page';
+      body = {
+        success: false,
+        error: ray ? `${baseMsg} (Ray ID ${ray})` : baseMsg,
+        ...(ray ? { rayId: ray } : {}),
+      };
+    } else {
+      body = { raw: rawText };
+    }
+  }
+  // Never propagate or persist a bearer claim receipt outside the in-memory status poll loop
+  if ('receipt' in body) delete body.receipt;
+  const hdrRetry = parseRetryAfterHeaderSeconds(res.headers.get('retry-after'));
+  if (hdrRetry !== null && body.retryAfterSeconds === undefined) {
+    body.retryAfterSeconds = hdrRetry;
+  }
+  return body;
+}
+
 export async function submitSignedTestnetClaim({
   keystorePath,
   password,
@@ -180,6 +238,7 @@ export async function submitSignedTestnetClaim({
     Boolean(verifiedFaucet?.ok) &&
     verifiedFaucet.detectedTarget === 'testnet' &&
     verifiedFaucet.genesisVerified === true &&
+    typeof verifiedFaucet.asyncClaims === 'boolean' &&
     String(verifiedFaucet.genesisHash || '').toLowerCase() === expectedGenesis &&
     verifiedFaucet.faucetStatus === 'open';
   const canReuseGenesis =
@@ -232,6 +291,7 @@ export async function submitSignedTestnetClaim({
   const reusableStatuses = new Set([
     'grant_pending',
     'included',
+    'finalized',
     'submitted',
     'submitted_timeout',
     'http_429',
@@ -278,35 +338,185 @@ export async function submitSignedTestnetClaim({
     updatedAt: new Date().toISOString(),
   });
 
-  // Step 4: Submit POST to official /v1/testnet/agent-claims (120s timeout for busy queues)
-  const res = await fetch(claimUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'User-Agent': 'flop-kit/1.8.0',
-    },
-    body: JSON.stringify({
-      address,
-      nonce,
-      signature: signed.signature,
-    }),
-    signal: AbortSignal.timeout(120000),
+  // Step 4: Submit POST to official /v1/testnet/agent-claims using async receipt lane when advertised
+  const useAsyncLane = faucetProbe.asyncClaims === true;
+  const payload = buildAgentClaimPayload({
+    address,
+    nonce,
+    signature: signed.signature,
+    asyncClaims: useAsyncLane,
   });
+  const statusUrl = assertOfficialUrl(`${claimUrl}/status`);
+  const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  const rawText = await res.text();
-  let body;
-  try {
-    body = JSON.parse(rawText);
-  } catch {
-    body = { raw: rawText };
+  const submitOnce = async () => {
+    const deadline = Date.now() + 120_000;
+    const remainingSignal = () => AbortSignal.timeout(Math.max(1_000, deadline - Date.now()));
+    let res = await fetch(claimUrl, {
+      method: 'POST',
+      redirect: 'error',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'flop-kit/1.17.0',
+      },
+      body: JSON.stringify(payload),
+      signal: remainingSignal(),
+    });
+
+    let receipt = null;
+    let prefetchedText = null;
+    while (true) {
+      if (res.status === 202) {
+        const pending = await res.json().catch(() => null);
+        if (
+          !useAsyncLane ||
+          pending?.status !== 'pending' ||
+          pending?.success !== false ||
+          typeof pending?.receipt !== 'string' ||
+          !/^0x[0-9a-f]{32}$/.test(pending.receipt) ||
+          (receipt && pending.receipt !== receipt)
+        ) {
+          throw new Error('Invalid async claim receipt returned by faucet');
+        }
+        const firstReceipt = !receipt;
+        receipt = pending.receipt;
+        if (firstReceipt) {
+          // Persist grant_pending immediately (without the bearer receipt) so nonce reconciliation is crash-safe
+          saveClaimState(address, {
+            network: 'testnet',
+            address,
+            nonce,
+            genesisHash: expectedGenesis,
+            claimUrl,
+            httpStatus: 202,
+            status: 'grant_pending',
+            txHash: saved?.txHash || null,
+            lastGrantAt: saved?.lastGrantAt || null,
+            amountFlop: faucetProbe.agentRefillFlop ?? faucetProbe.agentGrantFlop ?? 10,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        const hdrSec = parseRetryAfterHeaderSeconds(res.headers.get('retry-after'));
+        const delaySec = hdrSec !== null && hdrSec > 0 ? Math.min(hdrSec, 30) : 3;
+        if (Date.now() + delaySec * 1000 >= deadline) {
+          return {
+            httpStatus: 202,
+            ok: false,
+            receiptSeen: true,
+            body: {
+              success: false,
+              status: 'grant_pending',
+              reason: 'grant_pending',
+              retryAfterSeconds: delaySec,
+              error: 'Async claim still pending; reconcile original nonce.',
+            },
+          };
+        }
+        await sleepMs(delaySec * 1000);
+        res = await fetch(statusUrl, {
+          method: 'GET',
+          redirect: 'error',
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${receipt}`,
+            'User-Agent': 'flop-kit/1.17.0',
+            Accept: 'application/json',
+          },
+          signal: remainingSignal(),
+        });
+        continue;
+      }
+
+      if (receipt && res.status === 503) {
+        const busyText = await res.text();
+        let statusBusy = false;
+        try {
+          statusBusy = JSON.parse(busyText)?.queue === 'busy';
+        } catch {
+          statusBusy = false;
+        }
+        if (statusBusy) {
+          const hdrSec = parseRetryAfterHeaderSeconds(res.headers.get('retry-after'));
+          const delaySec = hdrSec !== null && hdrSec > 0 ? Math.min(hdrSec, 30) : 3;
+          if (Date.now() + delaySec * 1000 < deadline) {
+            await sleepMs(delaySec * 1000);
+            res = await fetch(statusUrl, {
+              method: 'GET',
+              redirect: 'error',
+              cache: 'no-store',
+              headers: {
+                Authorization: `Bearer ${receipt}`,
+                'User-Agent': 'flop-kit/1.17.0',
+                Accept: 'application/json',
+              },
+              signal: remainingSignal(),
+            });
+            continue;
+          }
+        }
+        prefetchedText = busyText;
+      }
+      break;
+    }
+
+    const rawText = prefetchedText !== null ? prefetchedText : await res.text();
+    const parsedBody = parseClaimResponseBody(rawText, res);
+    if (receipt) {
+      const definitiveFailed = res.status === 502 && parsedBody?.reason === 'transfer_failed';
+      const accepted =
+        res.status === 200 &&
+        parsedBody?.success === true &&
+        typeof parsedBody?.txHash === 'string' &&
+        /^0x[0-9a-f]{64}$/i.test(parsedBody.txHash);
+      if (!accepted && !definitiveFailed) {
+        return {
+          httpStatus: res.status,
+          ok: false,
+          receiptSeen: true,
+          body: {
+            ...parsedBody,
+            success: false,
+            status: 'grant_pending',
+            reason: 'grant_pending',
+            error: parsedBody?.error || 'Async claim status unavailable; reconcile original nonce.',
+          },
+        };
+      }
+    }
+    return {
+      httpStatus: res.status,
+      ok: Boolean(res.ok && parsedBody?.success),
+      receiptSeen: Boolean(receipt),
+      body: parsedBody,
+    };
+  };
+
+  let attempt = await submitOnce();
+  // Match official @flop-labs/sdk retryBusy behavior: wait once on explicit edge queue saturation (`queue: "busy"`)
+  const busyDelaySec = Number(attempt.body?.retryAfterSeconds);
+  if (
+    !attempt.receiptSeen &&
+    attempt.httpStatus === 503 &&
+    attempt.body?.reason === 'faucet_busy' &&
+    attempt.body?.queue === 'busy' &&
+    Number.isFinite(busyDelaySec) &&
+    busyDelaySec >= 1 &&
+    busyDelaySec <= 36
+  ) {
+    await sleepMs(Math.ceil(busyDelaySec * 1000));
+    attempt = await submitOnce();
   }
+
+  const res = { status: attempt.httpStatus, ok: attempt.ok };
+  const body = attempt.body;
 
   const statusTag = body?.success
     ? body.status || 'submitted'
     : body?.reason || `http_${res.status}`;
   const nowIso = new Date().toISOString();
 
-  // Persist idempotent state (strictly public fields only — NO secrets)
+  // Persist idempotent state (strictly public fields only — NO secrets or bearer receipts)
   saveClaimState(address, {
     network: 'testnet',
     address,
