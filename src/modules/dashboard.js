@@ -213,22 +213,73 @@ export function summarizeAccountLedger({
   };
 }
 
-async function fetchJsonSafe(url, timeoutMs = 10000) {
-  const safe = assertOfficialUrl(url);
+const lastGoodFlopscanByAddr = new Map();
+
+function readLocalWatcherSnapshot(address) {
   try {
-    const res = await fetch(safe, {
-      method: 'GET',
-      headers: {
-        'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) return { ok: false, status: res.status, data: null };
-    return { ok: true, status: res.status, data: await res.json() };
-  } catch (err) {
-    return { ok: false, status: 0, data: null, error: err?.message || String(err) };
+    const baseDir = path.dirname(getKeysDir());
+    const p = path.join(baseDir, 'watcher-state.json');
+    if (!fs.existsSync(p)) return null;
+    const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (address && j?.address && j.address !== address) return null;
+    return j;
+  } catch {
+    return null;
   }
+}
+
+export function applyWatcherWalletFallback(summary, watcherState) {
+  if (!summary || !watcherState) return { ...summary, watcherFallbackUsed: false };
+  let used = false;
+  const out = { ...summary };
+  if (
+    out.agentVoucherFlop === null &&
+    Number.isFinite(Number(watcherState.agentVoucherFlop))
+  ) {
+    out.agentVoucherFlop = Number(watcherState.agentVoucherFlop);
+    out.totalSpentInferenceFlop = out.agentVoucherFlop;
+    used = true;
+  }
+  if (
+    out.finalizedVoucherBlock === null &&
+    Number.isFinite(Number(watcherState.bestBlock))
+  ) {
+    out.finalizedVoucherBlock = Number(watcherState.bestBlock);
+  }
+  if (Number.isFinite(Number(watcherState.spendCount))) {
+    out.localSpendCount = Number(watcherState.spendCount);
+  }
+  return { ...out, watcherFallbackUsed: used };
+}
+
+async function fetchJsonSafe(url, timeoutMs = 10000, maxAttempts = 3) {
+  const safe = assertOfficialUrl(url);
+  let lastStatus = 0;
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const res = await fetch(safe, {
+        method: 'GET',
+        headers: {
+          'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      lastStatus = res.status;
+      if (res.ok) return { ok: true, status: res.status, data: await res.json() };
+      if (![429, 502, 503, 504].includes(res.status) || attempt === maxAttempts) {
+        return { ok: false, status: res.status, data: null };
+      }
+    } catch (err) {
+      lastError = err?.message || String(err);
+      if (attempt === maxAttempts) {
+        return { ok: false, status: lastStatus, data: null, error: lastError };
+      }
+    }
+    await new Promise((r) => setTimeout(r, attempt * 800));
+  }
+  return { ok: false, status: lastStatus, data: null, ...(lastError ? { error: lastError } : {}) };
 }
 
 export async function fetchWalletPortfolio(explicitAddress = null, maxFeeFlop = 0.25) {
@@ -275,12 +326,29 @@ export async function fetchWalletPortfolio(explicitAddress = null, maxFeeFlop = 
     ),
   ]);
 
-  const summary = summarizeAccountLedger({
+  const prevGood = lastGoodFlopscanByAddr.get(address) || {};
+  const nextGood = { ...prevGood };
+  if (vouchersRes.ok && vouchersRes.data) nextGood.vouchers = vouchersRes.data;
+  if (txsRes.ok && txsRes.data) nextGood.txs = txsRes.data;
+  if (nextGood.vouchers || nextGood.txs) {
+    if (lastGoodFlopscanByAddr.size > 32) lastGoodFlopscanByAddr.clear();
+    lastGoodFlopscanByAddr.set(address, nextGood);
+  }
+
+  const vouchersData = vouchersRes.ok ? vouchersRes.data : nextGood.vouchers || null;
+  const txsData = txsRes.ok ? txsRes.data : nextGood.txs || null;
+  const vouchersCached = !vouchersRes.ok && Boolean(vouchersData);
+  const txsCached = !txsRes.ok && Boolean(txsData);
+
+  const rawSummary = summarizeAccountLedger({
     address,
     balance,
-    vouchersJson: vouchersRes.ok ? vouchersRes.data : null,
-    transactions: txsRes.ok ? txsRes.data : null,
+    vouchersJson: vouchersData,
+    transactions: txsData,
   });
+  const localAddr = readLocalWalletAddress();
+  const watcherState = localAddr && localAddr === address ? readLocalWatcherSnapshot(address) : null;
+  const summary = applyWatcherWalletFallback(rawSummary, watcherState);
 
   const savedClaim = loadSavedClaimState(address);
   const gasGuarded = Boolean(feeInfo?.ok && feeInfo.estimatedGasFlop > maxFeeFlop);
@@ -293,10 +361,13 @@ export async function fetchWalletPortfolio(explicitAddress = null, maxFeeFlop = 
     vouchersApiUrl: `https://testnet.flopscan.io/api/accounts/${address}/vouchers?limit=5`,
     sources: {
       balanceRpcOk: Boolean(balance?.ok),
-      vouchersApiOk: Boolean(vouchersRes.ok),
+      vouchersApiOk: Boolean(vouchersRes.ok || vouchersCached),
       vouchersApiStatus: vouchersRes.status,
-      txsApiOk: Boolean(txsRes.ok),
+      vouchersCached,
+      txsApiOk: Boolean(txsRes.ok || txsCached),
       txsApiStatus: txsRes.status,
+      txsCached,
+      watcherFallbackUsed: Boolean(summary.watcherFallbackUsed),
     },
     savedClaimStatus: savedClaim?.status || null,
     gas: {
@@ -673,10 +744,16 @@ function renderWallet(w) {
   const voucherText = w.agentVoucherFlop !== null ? fmtFlop(w.agentVoucherFlop) : '—';
   const feeText = w.estimatedGasFeesFlop !== null ? fmtFlop(w.estimatedGasFeesFlop) + ' $FLOP' : '—';
 
-  const balSub = 'nonce #' + fmt(w.nonce) + ' · reserved ' + fmtFlop(w.reservedFlop || 0);
-  const claimSub = (w.claimCount !== null ? fmt(w.claimCount) + ' faucet claims' : 'Flopscan retrying') + (w.txHistoryTruncated ? ' (latest 200 txs)' : '');
-  const spentSub = w.channelOpensOk !== null ? fmt(w.channelOpensOk) + ' channels ok · ' + fmt(w.channelOpensFailed) + ' failed' : '1:1 settled compute';
-  const voucherSub = (w.voucherMintCount !== null ? fmt(w.voucherMintCount) + ' finalized mints' : 'Flopscan retrying') + (w.finalizedVoucherBlock ? ' · fin #' + fmt(w.finalizedVoucherBlock) : '');
+  const balSub = (w.nonce !== null ? fmt(w.nonce) + ' signed txs (nonce #' + fmt(w.nonce) + ')' : 'nonce —') + ' · reserved ' + fmtFlop(w.reservedFlop || 0);
+  const claimSub = (w.claimCount !== null ? fmt(w.claimCount) + ' faucet claims' + (w.sources?.txsCached ? ' (cached)' : '') : 'Flopscan retrying') + (w.txHistoryTruncated ? ' (latest 200 txs)' : '');
+  const spentSub = w.channelOpensOk !== null
+    ? fmt(w.channelOpensOk) + ' channels ok · ' + fmt(w.channelOpensFailed) + ' failed · ' + fmt(w.txCount) + ' txs'
+    : (w.localSpendCount !== undefined && w.localSpendCount !== null
+      ? fmt(w.localSpendCount) + ' settled sessions · ' + fmt(w.nonce) + ' on-chain txs'
+      : '1:1 settled compute');
+  const voucherSub = (w.voucherMintCount !== null
+    ? fmt(w.voucherMintCount) + ' finalized mints' + (w.sources?.vouchersCached ? ' (cached)' : '')
+    : (w.sources?.watcherFallbackUsed ? 'synced via local watcher' : 'Flopscan retrying')) + (w.finalizedVoucherBlock ? ' · fin #' + fmt(w.finalizedVoucherBlock) : '');
   const gasSub = gas.ok
     ? 'live: ' + Number(gas.multiplier).toFixed(1) + 'x (cap ' + Number(gas.maxFeeFlop).toFixed(2) + ' FLOP)'
     : 'live gas check pending';
@@ -1248,6 +1325,11 @@ export async function runDashboard(lang = 'en', options = {}) {
       { borderColor: c.cyan }
     )
   );
+
+  // Warm server-side Flopscan cache once on startup so the first browser load sees complete voucher & tx history immediately
+  if (!options.returnServer) {
+    fetchWalletPortfolio().catch(() => {});
+  }
 
   if (options.returnServer) {
     return { server, url, port: actualPort };

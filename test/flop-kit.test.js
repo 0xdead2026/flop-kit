@@ -36,7 +36,7 @@ import {
   parseRetryAfterHeaderSeconds,
   validateClaimNonce,
 } from '../src/modules/claim.js';
-import { createDashboardServer, summarizeAccountLedger } from '../src/modules/dashboard.js';
+import { applyWatcherWalletFallback, createDashboardServer, summarizeAccountLedger } from '../src/modules/dashboard.js';
 import {
   encodeBase58Btc,
   generateEncryptedDid,
@@ -941,6 +941,15 @@ test('Dashboard account ledger reconciles faucet batchAll claims, vouchers, gas 
   assert.equal(summary.channelOpensFailed, 1);
   assert.ok(Math.abs(summary.estimatedGasFeesFlop - 13.1004) < 0.0001);
   assert.equal(summary.recentMints[0].flop, 8.9874);
+
+  // Watcher fallback supplies last known finalized Agent Vouchers when Flopscan cold-starts with HTTP 503
+  const cold = applyWatcherWalletFallback(
+    { agentVoucherFlop: null, totalSpentInferenceFlop: null, finalizedVoucherBlock: null },
+    { agentVoucherFlop: 26.9959, bestBlock: 1363000, spendCount: 35 }
+  );
+  assert.equal(cold.watcherFallbackUsed, true);
+  assert.equal(cold.agentVoucherFlop, 26.9959);
+  assert.equal(cold.localSpendCount, 35);
 });
 
 test('Weekly telemetry report generator computes gas percentiles, enforces privacy guard, and syncs pins safely', () => {
@@ -1096,7 +1105,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.17\.1/);
+  assert.match(ver, /flop-kit v1\.17\.2/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
