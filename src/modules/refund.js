@@ -151,6 +151,7 @@ export function evaluateChannelRefund({
   expiresAtBlock,
   currentBlock,
   feeFlop,
+  availableFreeFlop = undefined,
   maxFeeFlop = 0.1,
   minNetFlop = 0.01,
 }) {
@@ -182,6 +183,18 @@ export function evaluateChannelRefund({
     return {
       eligible: false,
       reason: `fee_above_cap (${fee.toFixed(4)} > ${maxFeeFlop.toFixed(4)} FLOP)`,
+      netFlop: net,
+    };
+  }
+  if (
+    availableFreeFlop !== undefined &&
+    availableFreeFlop !== null &&
+    Number.isFinite(Number(availableFreeFlop)) &&
+    Number(availableFreeFlop) < fee * 1.15
+  ) {
+    return {
+      eligible: false,
+      reason: `insufficient_free_balance_for_fee (free=${Number(availableFreeFlop).toFixed(4)}, fee=${fee.toFixed(4)} FLOP)`,
       netFlop: net,
     };
   }
@@ -283,33 +296,41 @@ async function discoverCandidateChannelIdsFromFlopscan(address, limit = 200) {
   }
 
   const candidateIds = new Set();
-  const batchSize = 6;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const batchSize = 2;
   for (let i = 0; i < openTxs.length; i += batchSize) {
     const batch = openTxs.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (t) => {
-        try {
-          const dUrl = assertOfficialUrl(
-            `https://testnet.flopscan.io/api/transactions/${encodeURIComponent(t.hash)}`
-          );
-          const dr = await fetch(dUrl, {
-            headers: {
-              'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`,
-              Accept: 'application/json',
-            },
-            signal: AbortSignal.timeout(8000),
-          });
-          if (!dr.ok) return;
-          const dj = await dr.json();
-          const cid = extractChannelIdFromTxDetail(dj);
-          if (cid && !timedOutIds.has(cid)) {
-            candidateIds.add(cid);
+        const dUrl = assertOfficialUrl(
+          `https://testnet.flopscan.io/api/transactions/${encodeURIComponent(t.hash)}`
+        );
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          try {
+            const dr = await fetch(dUrl, {
+              headers: {
+                'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`,
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(10000),
+            });
+            if (dr.ok) {
+              const dj = await dr.json();
+              const cid = extractChannelIdFromTxDetail(dj);
+              if (cid && !timedOutIds.has(cid)) {
+                candidateIds.add(cid);
+              }
+              return;
+            }
+            if (![429, 502, 503, 504].includes(dr.status) || attempt === 3) return;
+          } catch {
+            if (attempt === 3) return;
           }
-        } catch {
-          // ignore transient explorer hiccup on individual tx
+          await sleep(attempt * 1200);
         }
       })
     );
+    if (i + batchSize < openTxs.length) await sleep(200);
   }
 
   return {
@@ -394,6 +415,7 @@ const isOpenStatus = (h, j) => {
     const curBlock = header.number.toNumber();
     const beforeAcc = await api.query.system.account(cfg.address);
     const beforeFree = Number(beforeAcc.data.free.toBigInt()) / 1e18;
+    let runningFree = beforeFree;
 
     const inspected = [];
     const refunded = [];
@@ -428,6 +450,10 @@ const isOpenStatus = (h, j) => {
         skipped.push({ ...item, reason: 'fee_above_cap' });
         continue;
       }
+      if (runningFree < fee * 1.15) {
+        skipped.push({ ...item, reason: 'insufficient_free_balance_for_fee' });
+        continue;
+      }
       if (net < cfg.minNetFlop || dep < fee * 1.25) {
         skipped.push({ ...item, reason: 'unprofitable_dust' });
         continue;
@@ -449,6 +475,7 @@ const isOpenStatus = (h, j) => {
           }).catch(reject);
         });
         refunded.push({ ...item, ...res });
+        if (res.ok) runningFree = Math.max(0, runningFree + dep - fee);
       }
     }
 

@@ -1046,6 +1046,22 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
   assert.equal(dust.eligible, false);
   assert.match(dust.reason, /^unprofitable_dust/);
 
+  // Insufficient free balance to cover timeout fee -> safely skipped before signing
+  const lowFree = evaluateChannelRefund({
+    channelId: cidA,
+    agent: addr,
+    expectedAgent: addr,
+    isOpen: true,
+    depositFlop: 9.9,
+    expiresAtBlock: 620000,
+    currentBlock: 1118324,
+    feeFlop: 0.59,
+    availableFreeFlop: 0.34,
+    maxFeeFlop: 1.0,
+  });
+  assert.equal(lowFree.eligible, false);
+  assert.match(lowFree.reason, /^insufficient_free_balance_for_fee/);
+
   // Non-expired channel -> safely skipped
   assert.equal(
     evaluateChannelRefund({
@@ -1080,7 +1096,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.17\.0/);
+  assert.match(ver, /flop-kit v1\.17\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
