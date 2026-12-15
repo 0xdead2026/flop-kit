@@ -318,6 +318,7 @@ export function resolveBalanceAdjustedSpendCap({
   estimatedGasFlop = 0.055,
   feeMultiplier = undefined,
   maxFeeFlop = 0.25,
+  maxFeeRatio = 0.2,
   cachedFreeFlop = null,
   cachedBalanceAt = null,
   nowMs = Date.now(),
@@ -325,8 +326,10 @@ export function resolveBalanceAdjustedSpendCap({
   const target = Number(targetCapFlop) > 0 ? Number(targetCapFlop) : 0.01;
   const reserve = Number.isFinite(Number(minBalanceFlop)) && Number(minBalanceFlop) >= 0 ? Number(minBalanceFlop) : 0.25;
   const feeCap = Number.isFinite(Number(maxFeeFlop)) && Number(maxFeeFlop) > 0 ? Number(maxFeeFlop) : 0;
+  const ratioCap = Number.isFinite(Number(maxFeeRatio)) && Number(maxFeeRatio) > 0 ? Number(maxFeeRatio) : 0;
 
   let effectiveGas = Number(estimatedGasFlop) > 0 ? Number(estimatedGasFlop) : 0.055;
+  let liveGasForRatio = effectiveGas;
   if (feeMultiplier !== undefined) {
     if (feeMultiplier === null || !Number.isFinite(Number(feeMultiplier))) {
       if (feeCap > 0) {
@@ -334,6 +337,7 @@ export function resolveBalanceAdjustedSpendCap({
       }
     } else {
       const liveGas = estimateChannelGasFlop(Number(feeMultiplier));
+      liveGasForRatio = liveGas;
       if (feeCap > 0 && liveGas > feeCap) {
         return {
           allow: false,
@@ -368,10 +372,23 @@ export function resolveBalanceAdjustedSpendCap({
       reason: `low_balance_reserve (free=${Number(freeFlop).toFixed(4)} FLOP, reserve=${reserve.toFixed(2)} FLOP, estGas=${effectiveGas.toFixed(4)} FLOP)`,
     };
   }
-  const adjusted = Number(Math.min(target, available).toFixed(4));
+  const adjusted = Math.max(0.01, Number(Math.min(target, available).toFixed(4)));
+  // Proportional fee efficiency guard: when fee multiplier > 1.5x (elevated gas), refuse small spends where gas exceeds ratioCap of the escrow
+  if (
+    feeMultiplier !== undefined &&
+    Number(feeMultiplier) > 1.5 &&
+    ratioCap > 0 &&
+    liveGasForRatio / adjusted > ratioCap
+  ) {
+    return {
+      allow: false,
+      capFlop: 0,
+      reason: `fee_ratio_too_high (estGas=${liveGasForRatio.toFixed(4)} FLOP is ${((liveGasForRatio / adjusted) * 100).toFixed(0)}% of ${adjusted.toFixed(4)} FLOP cap > ${(ratioCap * 100).toFixed(0)}%)`,
+    };
+  }
   return {
     allow: true,
-    capFlop: Math.max(0.01, adjusted),
+    capFlop: adjusted,
     reason: adjusted < target ? 'scaled_to_reserve' : 'ok',
   };
 }

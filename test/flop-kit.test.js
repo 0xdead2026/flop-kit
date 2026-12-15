@@ -670,6 +670,27 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   });
   assert.equal(normalGas.allow, true);
   assert.equal(normalGas.capFlop, 0.7197);
+  // Proportional fee ratio guard: allows high-yield 9.90 FLOP spend at 35x gas (~9% overhead) while blocking micro-spends
+  const highYieldAt35x = resolveBalanceAdjustedSpendCap({
+    targetCapFlop: 9.9,
+    freeFlop: 13.0,
+    minBalanceFlop: 1.5,
+    feeMultiplier: 35,
+    maxFeeFlop: 1.25,
+    maxFeeRatio: 0.2,
+  });
+  assert.equal(highYieldAt35x.allow, true);
+  assert.equal(highYieldAt35x.capFlop, 9.9);
+  const microAt35x = resolveBalanceAdjustedSpendCap({
+    targetCapFlop: 9.9,
+    freeFlop: 3.3,
+    minBalanceFlop: 1.5,
+    feeMultiplier: 35,
+    maxFeeFlop: 1.25,
+    maxFeeRatio: 0.2,
+  });
+  assert.equal(microAt35x.allow, false);
+  assert.match(microAt35x.reason, /^fee_ratio_too_high/);
 
   // Mailbox -> Relay fallback extracts unique active miners within minEscrow <= maxFlop and rotates by totalCount
   const mbFallback = extractMailboxRelayCandidates(
@@ -1105,7 +1126,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.17\.2/);
+  assert.match(ver, /flop-kit v1\.18\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
