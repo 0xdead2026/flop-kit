@@ -269,23 +269,23 @@ export function isFaucetRateLimitErrorMessage(errMsg) {
 }
 
 export const AGENT_INFERENCE_PROMPTS = Object.freeze([
-  'Explain in three concise bullet points how hash time-locked compute channels prevent miner non-delivery.',
-  'Summarize the difference between BF16 and FP8 quantization for transformer inference throughput in 4 sentences.',
-  'Write a compact JavaScript function that validates an SS58 address length and character set without dependencies.',
-  'Compare deterministic decoding (temperature 0) vs nucleus sampling for verifiable AI inference checks.',
-  'List three practical metrics a decentralized GPU miner should monitor to avoid SLA strikes.',
-  'Explain why cryptographic activation fingerprints (TOPLOC) are cheaper to verify than full model re-execution.',
-  'Give a brief technical overview of how Substrate runtime upgrades work without hard forks.',
-  'Write a short SQL query to compute 24-hour rolling transaction volume grouped by hour.',
-  'Explain the trade-off between context length and KV-cache VRAM consumption on 24GB GPUs.',
-  'Describe how idempotent request nonces prevent duplicate faucet payouts during network timeouts.',
-  'Summarize how Mixture-of-Experts models like Qwen3-30B-A3B reduce active FLOPs per generated token.',
-  'List four operational security practices for running an unattended Linux systemd timer daemon.',
-  'Explain the difference between finalized blocks and best blocks in GRANDPA/Aleph finality gadgets.',
-  'Write a concise bash one-liner to check memory usage and active status of a systemd service.',
-  'Compare HTTP/2 multiplexing vs WebSocket subscriptions for real-time blockchain telemetry polling.',
-  'Explain how bounded per-request spending caps protect autonomous AI agent wallets from runaway costs.',
+  'Write a comprehensive technical design note explaining how hash time-locked compute channels prevent miner non-delivery, covering channel opening, optimistic turns, cryptographic receipts, cooperative settlement, and timeout recovery with concrete edge cases.',
+  'Provide a detailed architectural comparison of BF16, FP8, and INT4 quantization for 14B-32B transformer inference serving, analyzing memory bandwidth, KV-cache sizing, numerical stability, throughput scaling, and latency trade-offs.',
+  'Design and explain a complete zero-dependency JavaScript module for SS58 address encoding, Blake2b checksum verification, and canonical nonce validation, including full reference code and edge-case test vectors.',
+  'Write an in-depth technical guide comparing deterministic greedy decoding, temperature scaling, and nucleus sampling for verifiable decentralized AI inference, explaining how activation fingerprinting (TOPLOC) detects divergence.',
+  'Author an operational runbook for decentralized GPU inference miners covering VRAM budgeting, thermal throttling, SLA uptime protection, offer capacity reservations, cooperative settlement latency, and automated recovery.',
+  'Explain in thorough detail how Substrate runtime upgrades execute forklessly via on-chain WebAssembly code substitution, including storage migrations, specVersion qualification, transaction fee multipliers, and client compatibility.',
+  'Write a thorough engineering analysis of Mixture-of-Experts architectures (such as Qwen3-30B-A3B and Qwen4-35B-A3B), detailing router load balancing, active vs total FLOPs per token, memory footprint, and serving batch efficiency.',
+  'Create a complete production checklist and systemd unit design guide for running resilient unattended Linux agent daemons on constrained 1GB VPS instances, covering MemoryMax, swap hygiene, secret isolation, and atomic state persistence.',
 ]);
+
+export function estimateModelParamScore(modelSlug = '') {
+  const s = String(modelSlug || '').toLowerCase();
+  const m = s.match(/(\d+(?:\.\d+)?)\s*b\b/);
+  if (m) return Number(m[1]);
+  if (s.includes('mini')) return 27;
+  return 0;
+}
 
 export function pickAgentPrompt(totalCount = 0) {
   const idx = Math.abs(Number(totalCount) || 0) % AGENT_INFERENCE_PROMPTS.length;
@@ -318,7 +318,7 @@ export function resolveBalanceAdjustedSpendCap({
   estimatedGasFlop = 0.055,
   feeMultiplier = undefined,
   maxFeeFlop = 0.25,
-  maxFeeRatio = 0.2,
+  maxFeeRatio = 0.35,
   cachedFreeFlop = null,
   cachedBalanceAt = null,
   nowMs = Date.now(),
@@ -610,8 +610,15 @@ export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.n
     ? fresh
     : wellFormed.filter((r) => !Number.isFinite(r.expiresAt) || r.expiresAt > nowMs - 5_000);
   if (!valid.length) return [];
-  const offset = Math.abs(Number(totalCount) || 0) % valid.length;
-  return [...valid.slice(offset), ...valid.slice(0, offset)].map((r) => ({
+  // Prefer larger parameter models (e.g. 32B > 14B > 8B > 4B) to maximize verified aggregateGn vouchers under runtime v1014057+,
+  // while rotating within the top parameter tier so consecutive runs still diversify across miners.
+  const ranked = [...valid].sort((a, b) => estimateModelParamScore(b.model) - estimateModelParamScore(a.model));
+  const topScore = estimateModelParamScore(ranked[0].model);
+  const topTier = ranked.filter((r) => estimateModelParamScore(r.model) === topScore);
+  const rest = ranked.filter((r) => estimateModelParamScore(r.model) !== topScore);
+  const offset = Math.abs(Number(totalCount) || 0) % topTier.length;
+  const ordered = [...topTier.slice(offset), ...topTier.slice(0, offset), ...rest];
+  return ordered.map((r) => ({
     address: r.miner,
     model: r.model,
     endpoint: `https://chat.flop.network/api/miner-session/${r.miner}`,
@@ -1066,7 +1073,7 @@ async function executeDirectSessionSpend({
       '--max-flop',
       String(maxFlop),
       '--max-tokens',
-      '128',
+      '1024',
       '--max-duration',
       String(maxDuration),
       '--via',
@@ -1085,7 +1092,8 @@ async function executeDirectSessionSpend({
       let err = '';
       const timer = setTimeout(() => {
         child.kill('SIGTERM');
-        reject(new Error('Direct session run timed out after 660s'));
+        const tail = (err || out || '').trim().slice(-180);
+        reject(new Error(`Direct session run timed out after 660s${tail ? ` (${tail})` : ''}`));
       }, 660000);
       child.stdout.on('data', (d) => {
         out += d.toString();
@@ -1214,6 +1222,27 @@ export async function runAutopilot(lang = 'en', options = {}) {
         fetchFeeMultiplier('testnet'),
       ]);
 
+      // Auto-clear stale agent_spend_missing if on-chain Agent Vouchers increased since last check (e.g. settled after child timeout)
+      if (walletReady && keystoreAddress && vouchers?.ok && vouchers.agentUnits) {
+        const curSpend = loadSpendState(keystoreAddress) || { address: keystoreAddress };
+        const prevUnits = curSpend.lastObservedVoucherUnits ? BigInt(curSpend.lastObservedVoucherUnits) : null;
+        const currUnits = BigInt(vouchers.agentUnits);
+        if (prevUnits !== null && currUnits > prevUnits) {
+          const curClaim = loadSavedClaimState(keystoreAddress);
+          if (curClaim && (curClaim.status === 'agent_spend_missing' || curClaim.status === 'rollover_spend_required')) {
+            saveClaimState(keystoreAddress, { ...curClaim, status: 'spend_completed' });
+            console.log(`[${ts()}] [CLAIM-UNLOCK] On-chain Agent Vouchers increased; clearing stale ${curClaim.status} gate.`);
+          }
+        }
+        if (prevUnits === null || currUnits !== prevUnits) {
+          saveSpendState(keystoreAddress, {
+            ...curSpend,
+            address: keystoreAddress,
+            lastObservedVoucherUnits: vouchers.agentUnits,
+          });
+        }
+      }
+
       // When waiting at gas reserve (including 1.5x live gas headroom), poll every 10m — or every 3m specifically after
       // HTTP 503 faucet_busy (still >= 7x slower than the faucet's retryAfterSeconds=25 hint, while strictly honoring any
       // longer server nextEligibleAt, HTTP 429 35m backoff, and ip_cooldown / address_cooldown windows).
@@ -1225,9 +1254,10 @@ export async function runAutopilot(lang = 'en', options = {}) {
         minBalanceFlop,
         feeInfo,
       });
+      const refreshedClaimState = keystoreAddress ? loadSavedClaimState(keystoreAddress) : initialClaimState;
       const faucetProbeGate = walletReady && keystoreAddress
         ? shouldProbeFaucet({
-            savedState: initialClaimState,
+            savedState: refreshedClaimState,
             minIntervalMinutes: needsRefillUrgently ? 10 : 20,
             busyIntervalMinutes: needsRefillUrgently ? 3 : 10,
           })

@@ -763,7 +763,7 @@ function renderWallet(w) {
     '<div class="kpi"><div class="lbl">Total Claimed</div><div class="val">' + esc(claimText) + '</div><div class="sub">' + esc(claimSub) + '</div></div>' +
     '<div class="kpi"><div class="lbl">Spent on Inference</div><div class="val">' + esc(spentText) + '</div><div class="sub">' + esc(spentSub) + '</div></div>' +
     '<div class="kpi k-green"><div class="lbl">Earned Agent Vouchers</div><div class="val">' + esc(voucherText) + '</div><div class="sub">' + esc(voucherSub) + '</div></div>' +
-    '<div class="kpi ' + (gas.guarded ? 'k-warn' : '') + '"><div class="lbl">Total Gas Fees</div><div class="val">' + esc(feeText) + '</div><div class="sub">' + esc(gasSub) + '</div></div>';
+    '<div class="kpi ' + (gas.guarded ? 'k-warn' : '') + '"><div class="lbl">Gas, Escrow &amp; Diff</div><div class="val">' + esc(feeText) + '</div><div class="sub">' + esc(gasSub) + '</div></div>';
 
   if (w.totalClaimedFlop > 0 && w.agentVoucherFlop !== null && w.freeFlop !== null) {
     const total = w.totalClaimedFlop;
@@ -776,7 +776,7 @@ function renderWallet(w) {
     document.getElementById('segBal').style.width = pB.toFixed(2) + '%';
     document.getElementById('reconLegend').innerHTML =
       '<span><i class="dot-l" style="background:var(--green)"></i>Vouchers / Inference: <strong>' + fmtFlop(w.agentVoucherFlop) + '</strong> (' + pV.toFixed(1) + '%)</span>' +
-      '<span><i class="dot-l" style="background:var(--yellow)"></i>Gas Fees: <strong>' + fmtFlop(w.estimatedGasFeesFlop) + '</strong> (' + pG.toFixed(1) + '%)</span>' +
+      '<span><i class="dot-l" style="background:var(--yellow)"></i>Gas / Escrow / Non-Voucher: <strong>' + fmtFlop(w.estimatedGasFeesFlop) + '</strong> (' + pG.toFixed(1) + '%)</span>' +
       '<span><i class="dot-l" style="background:var(--cyan)"></i>Free Balance: <strong>' + fmtFlop(w.freeFlop) + '</strong> (' + pB.toFixed(1) + '%)</span>' +
       '<span style="margin-left:auto;">Updated ' + esc(new Date(w.checkedAt).toLocaleTimeString()) + '</span>';
   }
