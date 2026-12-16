@@ -79,6 +79,7 @@ import {
   compareSemver,
   diffWatcherSnapshots,
   readCliPackageFromEnvFile,
+  shouldRollbackCliPackage,
   validateOfficialCliVersion,
   writeWatcherEnvFile,
 } from '../src/modules/watcher.js';
@@ -826,6 +827,41 @@ test('Zero-dependency System.Account storage key/decoder and 24/7 VPS watcher di
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+
+  // Watcher rollback refuses remote miner/timeout errors and older pre-pin versions, only rolling back genuine CLI crashes
+  assert.equal(
+    shouldRollbackCliPackage({
+      activeCliPackage: '@flop-labs/cli@0.12.3',
+      lastGoodCliPackage: '@flop-labs/cli@0.12.2',
+      pinnedCliPackage: '@flop-labs/cli@0.12.2',
+      consecutiveErrors: 4,
+      lastErrorCliPackage: '@flop-labs/cli@0.12.3',
+      lastError: '{"ok":false,"code":"SESSION_FAILED","message":"computeChannel.MinerCapacityFullyReserved"}',
+    }),
+    false
+  );
+  assert.equal(
+    shouldRollbackCliPackage({
+      activeCliPackage: '@flop-labs/cli@0.12.2',
+      lastGoodCliPackage: '@flop-labs/cli@0.11.1',
+      pinnedCliPackage: '@flop-labs/cli@0.12.2',
+      consecutiveErrors: 5,
+      lastErrorCliPackage: '@flop-labs/cli@0.12.2',
+      lastError: 'SyntaxError: Unexpected token',
+    }),
+    false
+  );
+  assert.equal(
+    shouldRollbackCliPackage({
+      activeCliPackage: '@flop-labs/cli@0.12.3',
+      lastGoodCliPackage: '@flop-labs/cli@0.12.2',
+      pinnedCliPackage: '@flop-labs/cli@0.12.2',
+      consecutiveErrors: 3,
+      lastErrorCliPackage: '@flop-labs/cli@0.12.3',
+      lastError: 'SyntaxError: Unexpected token',
+    }),
+    true
+  );
 });
 
 test('Zero-dependency TechnoCore Chat Ed25519 signer, DID fingerprint sharding, and offline verifier work strictly', () => {
@@ -1126,7 +1162,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.18\.1/);
+  assert.match(ver, /flop-kit v1\.18\.2/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

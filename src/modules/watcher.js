@@ -48,6 +48,41 @@ export function extractVersionFromCliPackage(pkg) {
   return m ? m[1] : null;
 }
 
+const TRANSIENT_OR_REMOTE_SPEND_ERR_RE =
+  /MinerCapacityFullyReserved|timed out after|ECONN|ETIMEDOUT|ENOTFOUND|HTTP\s+(?:429|50[0-4])|1010:\s*Invalid Transaction|FundsUnavailable|no live offers|channel.*(?:timeout|expired)|SESSION_FAILED/i;
+
+const LOCAL_CLI_CRASH_RE =
+  /SyntaxError|ReferenceError|TypeError|Cannot find module|MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|unknown option|Unknown argument/i;
+
+export function shouldRollbackCliPackage({
+  activeCliPackage,
+  lastGoodCliPackage,
+  pinnedCliPackage = OFFICIAL_CLI.cliPackage,
+  consecutiveErrors = 0,
+  lastErrorCliPackage = null,
+  lastError = '',
+  prevSpecVersion = null,
+  currSpecVersion = null,
+}) {
+  if (!activeCliPackage || !lastGoodCliPackage || activeCliPackage === lastGoodCliPackage) return false;
+  if (Number(consecutiveErrors) < 3) return false;
+  if (lastErrorCliPackage !== activeCliPackage) return false;
+  // Never roll back to an older CLI right across a runtime upgrade or below the pinned repo CLI
+  if (prevSpecVersion !== null && currSpecVersion !== null && prevSpecVersion !== currSpecVersion) {
+    return false;
+  }
+  const lastGoodVer = extractVersionFromCliPackage(lastGoodCliPackage);
+  const pinnedVer = extractVersionFromCliPackage(pinnedCliPackage);
+  if (lastGoodVer && pinnedVer && compareSemver(lastGoodVer, pinnedVer) < 0) {
+    return false;
+  }
+  const msg = String(lastError || '');
+  if (!msg) return false;
+  // Never blame the CLI for miner capacity / timeout / network / chain-state rejections
+  if (TRANSIENT_OR_REMOTE_SPEND_ERR_RE.test(msg)) return false;
+  return LOCAL_CLI_CRASH_RE.test(msg);
+}
+
 export function compareSemver(a, b) {
   const ma = String(a || '').trim().match(SEMVER_RE);
   const mb = String(b || '').trim().match(SEMVER_RE);
@@ -425,8 +460,21 @@ export async function runWatcher(lang = 'en', options = {}) {
       const agentVoucherFlop = vouchers?.ok ? Number(BigInt(vouchers.agentUnits || '0')) / 1e18 : prev?.agentVoucherFlop ?? null;
       let lastGoodCliPackage = prev?.lastGoodCliPackage || OFFICIAL_CLI.cliPackage;
       let blockedCliPackage = prev?.blockedCliPackage || null;
+      const pinnedVer = extractVersionFromCliPackage(OFFICIAL_CLI.cliPackage);
+      const prevGoodVer = extractVersionFromCliPackage(lastGoodCliPackage);
+      if (pinnedVer && (!prevGoodVer || compareSemver(prevGoodVer, pinnedVer) < 0)) {
+        lastGoodCliPackage = OFFICIAL_CLI.cliPackage;
+      }
       if (spendState?.totalCount > 0 && (spendState.consecutiveErrors || 0) === 0 && spendState.cliPackage) {
-        lastGoodCliPackage = spendState.cliPackage;
+        const spVer = extractVersionFromCliPackage(spendState.cliPackage);
+        const curGoodVer = extractVersionFromCliPackage(lastGoodCliPackage);
+        if (spVer && (!curGoodVer || compareSemver(spVer, curGoodVer) >= 0)) {
+          lastGoodCliPackage = spendState.cliPackage;
+        }
+      }
+      // If active CLI fails due to an outdated runtime spec version, clear any stale block so upgrade heals automatically
+      if (/Unsupported runtime spec version/i.test(String(spendState?.lastError || ''))) {
+        blockedCliPackage = null;
       }
 
       const curr = {
@@ -458,13 +506,21 @@ export async function runWatcher(lang = 'en', options = {}) {
 
       const events = diffWatcherSnapshots(prev, curr);
 
-      // 1) Auto-rollback if an auto-upgraded CLI triggers >= 3 consecutive spend errors
+      // 1) Auto-rollback ONLY if an auto-upgraded CLI triggers >= 3 consecutive local CLI crashes
+      // (never on miner capacity / network / timeout errors or below the pinned OFFICIAL_CLI version)
       if (
         autoUpgradeCli &&
         envFilePath &&
-        (spendState?.consecutiveErrors || 0) >= 3 &&
-        spendState?.lastErrorCliPackage === activeCliPackage &&
-        activeCliPackage !== lastGoodCliPackage
+        shouldRollbackCliPackage({
+          activeCliPackage,
+          lastGoodCliPackage,
+          pinnedCliPackage: OFFICIAL_CLI.cliPackage,
+          consecutiveErrors: spendState?.consecutiveErrors || 0,
+          lastErrorCliPackage: spendState?.lastErrorCliPackage || null,
+          lastError: spendState?.lastError || '',
+          prevSpecVersion: prev?.specVersion ?? null,
+          currSpecVersion: curr.specVersion,
+        })
       ) {
         writeWatcherEnvFile(envFilePath, { cliPackage: lastGoodCliPackage });
         blockedCliPackage = activeCliPackage;
