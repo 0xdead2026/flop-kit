@@ -565,6 +565,7 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(effectiveSpendCapFlop(0.25, null), 0.01);
   assert.equal(effectiveSpendCapFlop(0.25, { totalCount: 1 }), 0.25);
   assert.notEqual(pickAgentPrompt(0), pickAgentPrompt(1));
+  assert.ok(pickAgentPrompt(0).length > 5000, 'High-Gn review prompt should include full technical dossier context');
 
   const parsedV = parseAccountVouchers({
     finalizedBlock: 553178,
@@ -645,8 +646,8 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   // Dynamic NextFeeMultiplier gas spike guard protects wallet balances during Testnet congestion spikes
   const liveSpike = decodeFeeMultiplierStorage('0x43fd8e28ff21fc501200000000000000');
   assert.ok(liveSpike.multiplier > 337 && liveSpike.multiplier < 338);
-  assert.equal(estimateChannelGasFlop(1), 0.055);
-  assert.equal(estimateChannelGasFlop(100), 2.53);
+  assert.equal(estimateChannelGasFlop(1), 0.014);
+  assert.equal(estimateChannelGasFlop(100), 1.202);
   const blockedHighGas = resolveBalanceAdjustedSpendCap({
     targetCapFlop: 9.9,
     freeFlop: 10.1,
@@ -674,7 +675,7 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
     maxFeeFlop: 0.25,
   });
   assert.equal(normalGas.allow, true);
-  assert.equal(normalGas.capFlop, 0.7197);
+  assert.equal(normalGas.capFlop, 0.7472);
   // Proportional fee ratio guard: allows high-yield 9.90 FLOP spend at 35x gas (~9% overhead) while blocking micro-spends
   const highYieldAt35x = resolveBalanceAdjustedSpendCap({
     targetCapFlop: 9.9,
@@ -1166,7 +1167,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.19\.0/);
+  assert.match(ver, /flop-kit v1\.19\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

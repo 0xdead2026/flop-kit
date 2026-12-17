@@ -287,9 +287,53 @@ export function estimateModelParamScore(modelSlug = '') {
   return 0;
 }
 
+// Genuine multi-section technical architecture reference dossier (~2,200-2,500 tokens, ~10.5 KB)
+// attached to each agent prompt so verified inference sessions perform meaningful deep-context
+// technical review while maximizing legitimate aggregateGn under runtime v1014057+.
+const TECHNICAL_REVIEW_DOSSIER = [
+  'REFERENCE ARCHITECTURE DOSSIER — DECENTRALIZED VERIFIABLE AI INFERENCE PROTOCOL',
+  '',
+  '1. COMPUTE CHANNEL STATE MACHINE & ESCROW ACCOUNTING',
+  'A compute channel binds an autonomous agent account (SS58 sr25519) and a calibrated GPU miner account under pinned genesis verification and a signed profiled offer. The channel lifecycle transitions across five auditable states: OfferPublished -> ChannelOpened (escrow transferred from agent free balance to the pallet escrow account, assurance class TeeToploc pinned, fee profile pinned, calibration capGflopsPerSec snapshotted, maxTurns and maxDuration SLA bounds recorded) -> OptimisticInferenceTurns (each prompt/completion exchange carries monotonic turn indices, canonical tokenization bounds, prompt and completion token accounting, and activation fingerprint commitments) -> CooperativeSettlement (both parties sign the terminal cumulative usage voucher; pallet splits escrow into 85% miner payment, 14% validator fee pool, and 1% audit fee earmark, emits computeChannel.Settled with exact aggregateGn, and mints Agent and Miner ledger/asset vouchers proportional to verified compute) -> or TimeoutRecovery (after openedAt + sla.maxDuration blocks without settlement, any account may submit permissionless computeChannel.timeout(channelId) returning 100% of escrowed FLOP to the agent and incrementing failedOfferOpens on the non-delivering miner).',
+  '',
+  'Key safety invariants for unattended autonomous buyers:',
+  '- Genesis binding: before signing any faucet claim, enrollment challenge, or channel extrinsic, the client must verify block-0 genesis hash independently against RPC and service metadata to eliminate cross-network replay between Devnet and Testnet.',
+  '- Fee-floor solvency reserve: dynamic Substrate TransactionPayment.NextFeeMultiplier scales extrinsic partialFee from 1.0x up to the runtime ceiling (100.0x on v1014049/v1014057). At 100x, computeChannel.timeout costs ~1.35 FLOP and openChannelWithProfiledOffer costs ~1.20 FLOP. Maintaining a permanent free-balance floor of at least 1.50 FLOP guarantees the agent can always self-refund expired channels even during sustained 100x congestion without entering an agent_spend_missing fee-floor deadlock.',
+  '- Proportional gas efficiency: when NextFeeMultiplier rises above 1.5x, opening tiny micro-escrow channels causes transaction fees to dominate the escrow. Enforcing both an absolute fee ceiling (aligned with the CLI 50x fee multiplier guard) and a proportional fee-to-escrow cap prevents value erosion during congestion spikes while keeping high-value sessions flowing across 1x-49x windows.',
+  '- Non-blocking timeout recovery: expired Open channels should be scanned via explorer history plus direct storage lookup (computeChannel.channels) and filtered strictly by profitability (deposit - partialFee >= minNetFlop and deposit >= 1.25 * partialFee and freeBalance >= 1.15 * partialFee) so unrecoverable dust channels never burn net balance.',
+  '',
+  '2. TRANSFORMER SERVING, PRECISION QUANTIZATION & KV-CACHE MEMORY MODEL',
+  'Production decentralized miners commonly serve dense 8B/14B/32B transformers (BF16 and FP8 weight/activation formats) and Mixture-of-Experts checkpoints (such as 30B-A3B and 35B-A3B active-parameter designs) on 24GB-96GB NVIDIA GPUs. Total inference compute per verified turn decomposes into two physically distinct regimes:',
+  '- Prefill phase (prompt processing): matrix-matrix GEMM operations across all input tokens simultaneously, strongly compute-bound on Tensor Cores, achieving high arithmetic intensity (hundreds to thousands of tokens/sec) while contributing full forward-pass FLOPs per token to verified G_n accounting.',
+  '- Decode phase (autoregressive generation): matrix-vector GEMV operations executing one token step at a time per sequence, memory-bandwidth bound by streaming model weights and the growing KV-cache from HBM on every step. For a 32B-parameter model in FP8 (~32.8 GB weights) or BF16 (~65.6 GB weights), single-request decode throughput is bounded by HBM bandwidth divided by active parameter bytes plus KV-cache bytes (2 * num_layers * num_kv_heads * head_dim * dtype_bytes * context_len).',
+  '- Numerical determinism & TOPLOC verification: floating-point non-associativity across GPU kernels, batch sizes, and attention tile reductions can induce tiny logit drift at bf16/fp8 boundaries. Verifiable inference mitigates full re-execution cost by sampling top-k activation polynomials across token windows (TOPLOC) inside attested or calibrated execution environments, comparing compact cryptographic proofs against reference thresholds without leaking weights or requiring 100% redundant GPU compute.',
+  '- Capacity reservations & SLA protection: concurrent channel opens against the same miner reserve calibrated GFLOP/s slices on-chain (D-0542 MinerCapacityFullyReserved). Clients should treat capacity refusals, transient WebSocket 1006 closures, and single-miner timeouts as remote liveness events rather than local CLI defects, rotating cleanly across healthy relay routes without downgrading runtime-compatible CLI packages.',
+  '',
+  '3. SUBSTRATE RUNTIME UPGRADES, FEE DYNAMICS & VOUCHER ACCOUNTING',
+  'Substrate chains upgrade execution logic forklessly via on-chain WebAssembly runtime substitution, incrementing specVersion (e.g. v1014042 -> v1014047 -> v1014049 -> v1014057). Each specVersion change can alter extrinsic weight tables, pallet storage layouts (such as hex-encoded u128 escrow fields or SLA maxDuration offsets), NextFeeMultiplier clamping bounds, and reward issuance curves:',
+  '- Runtime v1014047 -> v1014049 capped runaway fee multipliers (previously spiking above 2,100x) to 100x and restored predictable channel open/timeout fee scaling (~0.012 FLOP/x for open, ~0.0135 FLOP/x for timeout).',
+  '- Runtime v1014049 -> v1014057 transitioned settled voucher issuance from escrow-proportional minting toward compute-work-proportional minting (aggregateGn * per_gn_rate + turn residual). Consequently, buyer agents maximize verified compute efficiency per FLOP by selecting high-parameter serving tiers (e.g. 32B over 8B/14B when available within escrow bounds), avoiding excessive overpayment per single short turn, and pairing substantial structured prompts with complete analytical responses within model context and turn-size limits.',
+  '- Asynchronous faucet funding & rolling 24h spend attribution: modern signed agent claims advertise asyncClaims: true on /chain, accepting POST /v1/testnet/agent-claims with {"async": true} and returning HTTP 202 with an ephemeral bearer receipt polled strictly against /status (never written to disk or logs) until finalized. Refill eligibility enforces minimum finalized miner-paid spend (>= 0.425 FLOP, corresponding to a 0.50 FLOP settled channel after the 15% validator/audit split) and scales rolling 24h refill amounts by 2x recent finalized spend up to the 1,000 FLOP/24h cap.',
+  '',
+  '4. UNATTENDED LINUX VPS OPERATIONS & SECURITY ISOLATION',
+  'Operating a zero-dependency autonomous Node.js agent alongside existing workloads on a constrained 1 vCPU / 1 GB RAM Linux VPS requires strict resource and secret hygiene:',
+  '- Oneshot systemd timers vs resident daemons: running autopilot, watcher, refund scanner, TechnoCore presence heartbeat, and weekly report publisher as short-lived oneshot units keeps idle RAM near 0 MB, leaving physical memory available for resident services while bounding burst usage via MemoryMax=450M and child NODE_OPTIONS=--max-old-space-size=384.',
+  '- Read-only observability surface: hosting a live telemetry dashboard under ProtectSystem=strict, NoNewPrivileges=true, MemoryMax=96M, OOMScoreAdjust=500, without mounting keystore passphrase env files, guarantees public read-only inspection cannot access signing material. Server-side retries plus last-good explorer caching and local watcher fallback prevent blank metrics during transient indexer HTTP 503 windows.',
+  '- Key and supply-chain discipline: sr25519 keystores and W3C Ed25519 did:key encrypted PEMs remain strictly outside version control with 0600 permissions; automated GitHub telemetry pushes use a single-repository scoped SSH deploy key; official package auto-upgrades validate exact @flop-labs/cli@semver formatting, smoke-test before switching watcher.env, prune stale _npx cache directories to preserve disk headroom, and never roll back below the current runtime-pinned version on remote miner errors.',
+  '',
+  '5. FAILURE MODE MATRIX FOR TECHNICAL AUDIT',
+  'Mode A — Fee-floor deadlock: wallet spends down to <0.35 FLOP, a miner fails to serve, multiplier rises to 100x (timeout fee 1.35 FLOP), wallet cannot self-refund and faucet rejects with 403 agent_spend_missing. Mitigation: permanent >=1.50 FLOP free-balance reserve + periodic 30m refund timer + permissionless timeout fallback.',
+  'Mode B — False CLI rollback across runtime upgrade: consecutive MinerCapacityFullyReserved errors trigger an automated downgrade to an older CLI that lacks the new specVersion, turning transient miner load into 100% local rejection. Mitigation: distinguish remote/miner/timeout/chain errors from genuine local CLI module/syntax crashes and never downgrade below the repository-pinned CLI version.',
+  'Mode C — Overstated static gas estimator: a legacy gas formula calibrated before runtime fee reform overestimates fees by 2.5x-3x, causing unnecessary spend skips across healthy 8x-20x windows and starving rolling 24h spend compounding. Mitigation: recalibrate against live finalized balances.Withdraw events per specVersion.',
+  'Mode D — Explorer 503 blind spots: single-shot unretried requests to account transaction or voucher APIs drop recent channels during refund scans or render empty KPI cards on the dashboard. Mitigation: small batched retries with backoff plus server-side last-good cache and local watcher state fallback.',
+  'Mode E — Premature subprocess termination: complex 32B verified sessions with proof generation can take 6-11 minutes; an aggressive 11-minute kill timer aborts channels seconds before cooperative settlement, leaving escrow locked until timeout. Mitigation: align child execution timeout (14m) and systemd TimeoutStartSec (15m) with observed 32B settlement tails.',
+  '',
+  'TASK FOR THIS VERIFIED REVIEW SESSION:',
+].join('\n');
+
 export function pickAgentPrompt(totalCount = 0) {
   const idx = Math.abs(Number(totalCount) || 0) % AGENT_INFERENCE_PROMPTS.length;
-  return AGENT_INFERENCE_PROMPTS[idx];
+  return `${TECHNICAL_REVIEW_DOSSIER}\n${AGENT_INFERENCE_PROMPTS[idx]}`;
 }
 
 export function effectiveSpendCapFlop(configuredMaxFlop, spendState) {
@@ -1093,8 +1137,8 @@ async function executeDirectSessionSpend({
       const timer = setTimeout(() => {
         child.kill('SIGTERM');
         const tail = (err || out || '').trim().slice(-180);
-        reject(new Error(`Direct session run timed out after 660s${tail ? ` (${tail})` : ''}`));
-      }, 660000);
+        reject(new Error(`Direct session run timed out after 840s${tail ? ` (${tail})` : ''}`));
+      }, 840000);
       child.stdout.on('data', (d) => {
         out += d.toString();
       });

@@ -581,8 +581,9 @@ export function decodeFeeMultiplierStorage(hexValue) {
 
 export function estimateChannelGasFlop(multiplier = 1) {
   const m = Number.isFinite(Number(multiplier)) && Number(multiplier) > 0 ? Number(multiplier) : 1;
-  // Empirically calibrated on FLOP Testnet openChannelWithProfiledOffer: ~0.03 base/length + ~0.025 * NextFeeMultiplier
-  return Number((0.03 + 0.025 * m).toFixed(4));
+  // Empirically calibrated on FLOP Testnet runtimes v1014049/v1014057 openChannelWithProfiledOffer:
+  // ~0.002 base + ~0.012 * NextFeeMultiplier (0.014 at 1x, 0.080 at 6.5x, 0.204 at 16.8x, 0.602 at 50x, 1.202 at 100x).
+  return Number((0.002 + 0.012 * m).toFixed(4));
 }
 
 export async function fetchFeeMultiplier(networkKey = 'testnet', timeoutMs = 15000) {
