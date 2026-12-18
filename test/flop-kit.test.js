@@ -9,6 +9,7 @@ import { NETWORKS, OFFICIAL_CLI } from '../src/constants.js';
 import { MESSAGES, t } from '../src/i18n.js';
 import { buildOfficialSessionCommand } from '../src/modules/agent.js';
 import {
+  computeSdkMaxFeeMultiplierRaw,
   effectiveSpendCapFlop,
   estimateModelParamScore,
   extractMailboxRelayCandidates,
@@ -724,6 +725,10 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   // Active CLI override only accepts official @flop-labs/cli@semver
   assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: '@flop-labs/cli@0.10.9' }), '@flop-labs/cli@0.10.9');
   assert.equal(resolveActiveCliPackage({ FLOP_CLI_PACKAGE: 'evil-pkg@1.0.0; rm -rf /' }), OFFICIAL_CLI.cliPackage);
+  // Bounded SDK fee multiplier ceiling stays strictly finite (50x..105x)
+  assert.equal(computeSdkMaxFeeMultiplierRaw(0.25), (50n * 10n ** 18n).toString());
+  assert.equal(computeSdkMaxFeeMultiplierRaw(1.35), (105n * 10n ** 18n).toString());
+  assert.equal(computeSdkMaxFeeMultiplierRaw(999), (105n * 10n ** 18n).toString());
 
   const addr = '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY';
   const gwUrl = 'https://gateway.testnet.flop.network';
@@ -1012,6 +1017,14 @@ test('Dashboard account ledger reconciles faucet batchAll claims, vouchers, gas 
   assert.equal(cold.watcherFallbackUsed, true);
   assert.equal(cold.agentVoucherFlop, 26.9959);
   assert.equal(cold.localSpendCount, 35);
+  // Watcher also upgrades stale cached Flopscan voucher count when watcher observed a newer higher finalized total
+  const staleUpgrade = applyWatcherWalletFallback(
+    { agentVoucherFlop: 27.0114, totalSpentInferenceFlop: 27.0114, finalizedVoucherBlock: 1557364, totalOutflowFlop: 50 },
+    { agentVoucherFlop: 27.0318, bestBlock: 1602896, spendCount: 47 }
+  );
+  assert.equal(staleUpgrade.watcherFallbackUsed, true);
+  assert.equal(staleUpgrade.agentVoucherFlop, 27.0318);
+  assert.equal(staleUpgrade.finalizedVoucherBlock, 1602896);
 });
 
 test('Weekly telemetry report generator computes gas percentiles, enforces privacy guard, and syncs pins safely', () => {
@@ -1167,7 +1180,7 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.19\.1/);
+  assert.match(ver, /flop-kit v1\.20\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

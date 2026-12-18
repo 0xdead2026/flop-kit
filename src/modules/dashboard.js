@@ -232,19 +232,24 @@ export function applyWatcherWalletFallback(summary, watcherState) {
   if (!summary || !watcherState) return { ...summary, watcherFallbackUsed: false };
   let used = false;
   const out = { ...summary };
+  const watcherVoucher = Number(watcherState.agentVoucherFlop);
   if (
-    out.agentVoucherFlop === null &&
-    Number.isFinite(Number(watcherState.agentVoucherFlop))
+    Number.isFinite(watcherVoucher) &&
+    (out.agentVoucherFlop === null || watcherVoucher > Number(out.agentVoucherFlop) + 1e-6)
   ) {
-    out.agentVoucherFlop = Number(watcherState.agentVoucherFlop);
-    out.totalSpentInferenceFlop = out.agentVoucherFlop;
+    out.agentVoucherFlop = watcherVoucher;
+    out.totalSpentInferenceFlop = watcherVoucher;
+    if (out.totalOutflowFlop !== null) {
+      out.estimatedGasFeesFlop = Math.max(0, out.totalOutflowFlop - watcherVoucher);
+    }
     used = true;
   }
+  const watcherBlock = Number(watcherState.bestBlock);
   if (
-    out.finalizedVoucherBlock === null &&
-    Number.isFinite(Number(watcherState.bestBlock))
+    Number.isFinite(watcherBlock) &&
+    (out.finalizedVoucherBlock === null || (used && watcherBlock > Number(out.finalizedVoucherBlock)))
   ) {
-    out.finalizedVoucherBlock = Number(watcherState.bestBlock);
+    out.finalizedVoucherBlock = watcherBlock;
   }
   if (Number.isFinite(Number(watcherState.spendCount))) {
     out.localSpendCount = Number(watcherState.spendCount);

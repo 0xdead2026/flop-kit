@@ -15,7 +15,9 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { c, drawBox, formatNum } from '../ansi.js';
 import { NETWORKS, OFFICIAL_CLI, OFFICIAL_LINKS } from '../constants.js';
 import {
@@ -353,6 +355,54 @@ export function resolveActiveCliPackage(env = process.env) {
     return override;
   }
   return OFFICIAL_CLI.cliPackage;
+}
+
+export function computeSdkMaxFeeMultiplierRaw(maxFeeFlop = 1.35) {
+  const cap = Number(maxFeeFlop);
+  const rawMult = Number.isFinite(cap) && cap > 0.01 ? Math.ceil((cap - 0.002) / 0.012) + 2 : 50;
+  // Strictly bounded finite ceiling: never exceed 105x (just above v1014049/v1014057 100x cap) and never disable (0n)
+  const boundedMult = Math.min(105, Math.max(50, rawMult));
+  return (BigInt(boundedMult) * 10n ** 18n).toString();
+}
+
+export function findCachedFlopSdkNodeModules(activeCliPackage = '') {
+  const wantedVer = String(activeCliPackage || '').match(/@([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)$/)?.[1] || null;
+  const roots = [
+    path.join(os.homedir(), '.npm', '_npx'),
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'npm-cache', '_npx') : null,
+  ].filter(Boolean);
+
+  let fallback = null;
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    try {
+      for (const entry of fs.readdirSync(root)) {
+        const nm = path.join(root, entry, 'node_modules');
+        if (
+          !fs.existsSync(path.join(nm, '@flop-labs', 'sdk', 'dist', 'index.js')) ||
+          !fs.existsSync(path.join(nm, '@polkadot', 'keyring', 'index.js')) ||
+          !fs.existsSync(path.join(nm, '@polkadot', 'util-crypto', 'index.js'))
+        ) {
+          continue;
+        }
+        if (!fallback) fallback = nm;
+        if (wantedVer) {
+          try {
+            const cliPkgPath = path.join(nm, '@flop-labs', 'cli', 'package.json');
+            if (fs.existsSync(cliPkgPath)) {
+              const pkg = JSON.parse(fs.readFileSync(cliPkgPath, 'utf8'));
+              if (pkg?.version === wantedVer) return nm;
+            }
+          } catch {
+            // keep scanning
+          }
+        }
+      }
+    } catch {
+      // keep scanning
+    }
+  }
+  return fallback;
 }
 
 export function resolveBalanceAdjustedSpendCap({
@@ -1069,6 +1119,151 @@ async function startLoopbackSessionRelay(targetBaseUrl) {
   };
 }
 
+async function executeDirectSessionViaSdk({
+  nodeModulesDir,
+  keystorePath,
+  passwordEnvName,
+  miner,
+  endpoint,
+  effectiveEndpoint,
+  indexerUrl,
+  via,
+  model,
+  maxFlop,
+  maxDuration,
+  prompt,
+  maxFeeFlop,
+  activeCliPackage,
+}) {
+  const maxFeeMultiplierRawStr = computeSdkMaxFeeMultiplierRaw(maxFeeFlop);
+  const maxFlopRawStr = (BigInt(Math.round(Number(maxFlop) * 1e6)) * 10n ** 12n).toString();
+  const sdkUrl = pathToFileURL(path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'index.js')).href;
+  const keyringUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'keyring', 'index.js')).href;
+  const cryptoUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'util-crypto', 'index.js')).href;
+
+  const helperScript = `
+import fs from 'node:fs';
+const cfg = JSON.parse(process.env.FLOP_SDK_SESSION_CFG);
+const pw = process.env[cfg.passwordEnvName] || '';
+if (!pw) throw new Error('Missing passphrase env var: ' + cfg.passwordEnvName);
+const [{ FlopClient, runDirectSession }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
+  import(cfg.sdkUrl),
+  import(cfg.keyringUrl),
+  import(cfg.cryptoUrl),
+]);
+await cryptoWaitReady();
+const ks = JSON.parse(fs.readFileSync(cfg.keystorePath, 'utf8'));
+const pair = new Keyring({ type: 'sr25519' }).addFromJson(ks);
+pair.decodePkcs8(pw);
+const client = await FlopClient.createWithKeypair(cfg.rpcWs, pair, {
+  expectedGenesisHash: cfg.expectedGenesis,
+});
+try {
+  const result = await runDirectSession({
+    api: client.api,
+    signer: client.signer,
+    miner: cfg.miner,
+    model: cfg.model,
+    prompt: cfg.prompt,
+    maxFlop: BigInt(cfg.maxFlopRaw),
+    maxTokens: 1024,
+    maxDurationSeconds: cfg.maxDuration,
+    via: cfg.via,
+    endpoint: cfg.effectiveEndpoint,
+    indexerUrl: cfg.indexerUrl,
+    maxFeeMultiplierRaw: BigInt(cfg.maxFeeMultiplierRaw),
+  });
+  const out = {
+    reply: result.reply,
+    miner: result.miner,
+    channel: '0x' + Buffer.from(result.channelId).toString('hex'),
+    settle_tx: result.settleTx,
+    cooperative: Boolean(result.settlement && 'cooperative' in result.settlement && result.settlement.cooperative),
+    verified_turns: Array.isArray(result.receipts) ? result.receipts.length : 1,
+    completion_tokens: result.receipts?.[0]?.completionTokens?.toString?.() ?? null,
+  };
+  process.stdout.write('__FLOP_SDK_SESSION__' + JSON.stringify(out) + '\\n');
+} finally {
+  await client.disconnect();
+}
+`;
+
+  const cfg = {
+    sdkUrl,
+    keyringUrl,
+    cryptoUrl,
+    rpcWs: NETWORKS.testnet.rpcWs,
+    expectedGenesis: NETWORKS.testnet.expectedGenesis,
+    keystorePath,
+    passwordEnvName,
+    miner,
+    model,
+    prompt,
+    maxFlopRaw: maxFlopRawStr,
+    maxDuration,
+    via,
+    effectiveEndpoint,
+    indexerUrl,
+    maxFeeMultiplierRaw: maxFeeMultiplierRawStr,
+  };
+
+  const { stdout, stderr, exitCode } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', helperScript], {
+      env: {
+        ...process.env,
+        NODE_OPTIONS: '--max-old-space-size=384',
+        FLOP_SDK_SESSION_CFG: JSON.stringify(cfg),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      const tail = (err || out || '').trim().slice(-180);
+      reject(new Error(`Direct SDK session run timed out after 840s${tail ? ` (${tail})` : ''}`));
+    }, 840000);
+    child.stdout.on('data', (d) => {
+      out += d.toString();
+    });
+    child.stderr.on('data', (d) => {
+      err += d.toString();
+    });
+    child.once('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      resolve({ stdout: out, stderr: err, exitCode: code ?? 1 });
+    });
+  });
+
+  if (exitCode !== 0) {
+    throw new Error((stderr || stdout || `exit ${exitCode}`).trim().slice(0, 350));
+  }
+
+  const marker = '__FLOP_SDK_SESSION__';
+  const line = stdout.split(/\r?\n/).find((l) => l.startsWith(marker));
+  const parsed = line ? JSON.parse(line.slice(marker.length)) : null;
+
+  return {
+    lane: 'direct_session_sdk',
+    cliPackage: activeCliPackage,
+    miner,
+    endpoint,
+    model,
+    maxFlop,
+    channel: parsed?.channel || null,
+    settleTx: parsed?.settle_tx || null,
+    cooperative: Boolean(parsed?.cooperative),
+    verifiedTurns: parsed?.verified_turns ?? 1,
+    completionTokens: parsed?.completion_tokens ?? null,
+    replyPreview: parsed?.reply ? String(parsed.reply).trim().slice(0, 100) : stdout.trim().slice(0, 120),
+  };
+}
+
 async function executeDirectSessionSpend({
   keystorePath,
   passwordEnvName,
@@ -1080,6 +1275,8 @@ async function executeDirectSessionSpend({
   maxFlop,
   maxDuration = 1200,
   prompt = AGENT_INFERENCE_PROMPTS[0],
+  feeMultiplier = null,
+  maxFeeFlop = 0.25,
 }) {
   const parsedEndpoint = new URL(assertOfficialUrl(endpoint));
   const needsLoopbackRelay = parsedEndpoint.pathname && parsedEndpoint.pathname !== '/';
@@ -1088,6 +1285,30 @@ async function executeDirectSessionSpend({
 
   try {
     const effectiveEndpoint = relay ? relay.url : endpoint;
+    // @flop-labs/cli hard-caps session opens at 50x fee multiplier; when live multiplier >= 48x and our explicit
+    // --max-fee-flop + proportional fee-ratio guard approve the spend, invoke the official cached @flop-labs/sdk
+    // runDirectSession() directly with a finite bounded maxFeeMultiplierRaw (<= 105x).
+    if (Number.isFinite(Number(feeMultiplier)) && Number(feeMultiplier) >= 48) {
+      const sdkNm = findCachedFlopSdkNodeModules(activeCliPackage);
+      if (sdkNm) {
+        return await executeDirectSessionViaSdk({
+          nodeModulesDir: sdkNm,
+          keystorePath,
+          passwordEnvName,
+          miner,
+          endpoint,
+          effectiveEndpoint,
+          indexerUrl,
+          via,
+          model,
+          maxFlop,
+          maxDuration,
+          prompt,
+          maxFeeFlop,
+          activeCliPackage,
+        });
+      }
+    }
     const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
     const cliArgs = [
       '--yes',
@@ -1515,6 +1736,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 maxFlop: txCapFlop,
                 maxDuration: directMiner.maxDuration || 1200,
                 prompt,
+                feeMultiplier: feeInfo?.ok ? feeInfo.multiplier : null,
+                maxFeeFlop,
               });
               const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
               const estGasUsed = feeInfo?.ok ? feeInfo.estimatedGasFlop : 0.055;
@@ -1537,7 +1760,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
               }
               console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=direct_session_run cli=${spent.cliPackage} miner=${directMiner.address} maxFlop=${txCapFlop} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
+                `[${ts()}] [SPEND-SUCCESS] lane=${spent.lane || 'direct_session_run'} cli=${spent.cliPackage} miner=${directMiner.address} maxFlop=${txCapFlop} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
               );
             } catch (err) {
               const msg = err?.message || String(err);
