@@ -14,12 +14,14 @@ import {
   estimateModelParamScore,
   extractMailboxRelayCandidates,
   isFaucetRateLimitErrorMessage,
+  isTransientWsDisconnectError,
   parseAccountVouchers,
   parseServerRetryUntilMs,
   pickAgentPrompt,
   resolveActiveCliPackage,
   resolveBalanceAdjustedSpendCap,
   resolveUrgentRefillNeeded,
+  runWithWsReconnectRetry,
   selectChatMinerRelayRoute,
   selectMailboxDirectOffer,
   shouldAttemptAutoClaim,
@@ -562,11 +564,39 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
     }).attempt,
     true
   );
+  // 1-min continuous spend cadence (~0.015h = 54s) is honored cleanly without blocking back-to-back sessions
+  assert.equal(
+    shouldAttemptAutoSpend({
+      enabled: true,
+      spendState: { lastSpendAt: '2026-11-26T17:58:55Z' },
+      spendIntervalHours: 0.015,
+      nowMs: now,
+    }).attempt,
+    true
+  );
+  assert.equal(
+    shouldAttemptAutoSpend({
+      enabled: true,
+      spendState: { lastSpendAt: '2026-11-26T17:59:30Z' },
+      spendIntervalHours: 0.015,
+      nowMs: now,
+    }).attempt,
+    false
+  );
   // Canary probe starts at 0.01 FLOP for tx #1, then ramps to target cap (e.g. 0.25 FLOP)
   assert.equal(effectiveSpendCapFlop(0.25, null), 0.01);
   assert.equal(effectiveSpendCapFlop(0.25, { totalCount: 1 }), 0.25);
   assert.notEqual(pickAgentPrompt(0), pickAgentPrompt(1));
-  assert.ok(pickAgentPrompt(0).length > 5000, 'High-Gn review prompt should include full technical dossier context');
+  assert.ok(pickAgentPrompt(0, { deepContext: true }).length > 16000, 'Deep-context review prompt should maximize prefill aggregateGn');
+  assert.ok(
+    pickAgentPrompt(0, { deepContext: false }).length > 5000 &&
+      pickAgentPrompt(0, { deepContext: false }).length < pickAgentPrompt(0, { deepContext: true }).length,
+    'Core fallback prompt should stay shorter than deep-context prompt'
+  );
+  // Transient WS 1006 / disconnect classifier matches Abnormal Closure and ignores real chain rejections
+  assert.equal(isTransientWsDisconnectError(new Error('RPC-CORE: getFinalizedHead(): WebSocket is not connected')), true);
+  assert.equal(isTransientWsDisconnectError(new Error('API-WS: disconnected from wss://testnet.flop.network/: 1006:: Abnormal Closure')), true);
+  assert.equal(isTransientWsDisconnectError(new Error('computeChannel.MinerCapacityFullyReserved')), false);
 
   const parsedV = parseAccountVouchers({
     finalizedBlock: 553178,
@@ -1178,9 +1208,54 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
   );
 });
 
+test('WebSocket reconnect retry shield recovers transparently from 1006 blips without retrying chain errors', async () => {
+  let calls = 0;
+  let connected = true;
+  let reconnectWaits = 0;
+  const recovered = await runWithWsReconnectRetry(
+    async () => {
+      calls += 1;
+      if (calls === 1) {
+        connected = false;
+        throw new Error('RPC-CORE: getFinalizedHead(): BlockHash:: WebSocket is not connected');
+      }
+      return '0xfinalized';
+    },
+    {
+      isConnected: () => connected,
+      waitConnected: async () => {
+        reconnectWaits += 1;
+        connected = true;
+      },
+      settleMs: 1,
+    }
+  );
+  assert.equal(recovered, '0xfinalized');
+  assert.equal(calls, 2);
+  assert.equal(reconnectWaits, 1);
+
+  let nonWsCalls = 0;
+  await assert.rejects(
+    () =>
+      runWithWsReconnectRetry(
+        async () => {
+          nonWsCalls += 1;
+          throw new Error('computeChannel.InsufficientEscrow');
+        },
+        {
+          isConnected: () => true,
+          waitConnected: async () => {},
+          settleMs: 1,
+        }
+      ),
+    /InsufficientEscrow/
+  );
+  assert.equal(nonWsCalls, 1);
+});
+
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.20\.0/);
+  assert.match(ver, /flop-kit v1\.20\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

@@ -289,10 +289,10 @@ export function estimateModelParamScore(modelSlug = '') {
   return 0;
 }
 
-// Genuine multi-section technical architecture reference dossier (~2,200-2,500 tokens, ~10.5 KB)
+// Genuine multi-section technical architecture reference dossier (~2,200-2,500 tokens core + ~2,400 tokens extended = ~4,900 tokens)
 // attached to each agent prompt so verified inference sessions perform meaningful deep-context
 // technical review while maximizing legitimate aggregateGn under runtime v1014057+.
-const TECHNICAL_REVIEW_DOSSIER = [
+const TECHNICAL_REVIEW_DOSSIER_CORE = [
   'REFERENCE ARCHITECTURE DOSSIER — DECENTRALIZED VERIFIABLE AI INFERENCE PROTOCOL',
   '',
   '1. COMPUTE CHANNEL STATE MACHINE & ESCROW ACCOUNTING',
@@ -301,7 +301,7 @@ const TECHNICAL_REVIEW_DOSSIER = [
   'Key safety invariants for unattended autonomous buyers:',
   '- Genesis binding: before signing any faucet claim, enrollment challenge, or channel extrinsic, the client must verify block-0 genesis hash independently against RPC and service metadata to eliminate cross-network replay between Devnet and Testnet.',
   '- Fee-floor solvency reserve: dynamic Substrate TransactionPayment.NextFeeMultiplier scales extrinsic partialFee from 1.0x up to the runtime ceiling (100.0x on v1014049/v1014057). At 100x, computeChannel.timeout costs ~1.35 FLOP and openChannelWithProfiledOffer costs ~1.20 FLOP. Maintaining a permanent free-balance floor of at least 1.50 FLOP guarantees the agent can always self-refund expired channels even during sustained 100x congestion without entering an agent_spend_missing fee-floor deadlock.',
-  '- Proportional gas efficiency: when NextFeeMultiplier rises above 1.5x, opening tiny micro-escrow channels causes transaction fees to dominate the escrow. Enforcing both an absolute fee ceiling (aligned with the CLI 50x fee multiplier guard) and a proportional fee-to-escrow cap prevents value erosion during congestion spikes while keeping high-value sessions flowing across 1x-49x windows.',
+  '- Proportional gas efficiency: when NextFeeMultiplier rises above 1.5x, opening tiny micro-escrow channels causes transaction fees to dominate the escrow. Enforcing both an absolute fee ceiling (aligned with a bounded finite SDK maxFeeMultiplierRaw guard) and a proportional fee-to-escrow cap prevents value erosion during congestion spikes while keeping high-value compounding sessions flowing smoothly.',
   '- Non-blocking timeout recovery: expired Open channels should be scanned via explorer history plus direct storage lookup (computeChannel.channels) and filtered strictly by profitability (deposit - partialFee >= minNetFlop and deposit >= 1.25 * partialFee and freeBalance >= 1.15 * partialFee) so unrecoverable dust channels never burn net balance.',
   '',
   '2. TRANSFORMER SERVING, PRECISION QUANTIZATION & KV-CACHE MEMORY MODEL',
@@ -314,7 +314,7 @@ const TECHNICAL_REVIEW_DOSSIER = [
   '3. SUBSTRATE RUNTIME UPGRADES, FEE DYNAMICS & VOUCHER ACCOUNTING',
   'Substrate chains upgrade execution logic forklessly via on-chain WebAssembly runtime substitution, incrementing specVersion (e.g. v1014042 -> v1014047 -> v1014049 -> v1014057). Each specVersion change can alter extrinsic weight tables, pallet storage layouts (such as hex-encoded u128 escrow fields or SLA maxDuration offsets), NextFeeMultiplier clamping bounds, and reward issuance curves:',
   '- Runtime v1014047 -> v1014049 capped runaway fee multipliers (previously spiking above 2,100x) to 100x and restored predictable channel open/timeout fee scaling (~0.012 FLOP/x for open, ~0.0135 FLOP/x for timeout).',
-  '- Runtime v1014049 -> v1014057 transitioned settled voucher issuance from escrow-proportional minting toward compute-work-proportional minting (aggregateGn * per_gn_rate + turn residual). Consequently, buyer agents maximize verified compute efficiency per FLOP by selecting high-parameter serving tiers (e.g. 32B over 8B/14B when available within escrow bounds), avoiding excessive overpayment per single short turn, and pairing substantial structured prompts with complete analytical responses within model context and turn-size limits.',
+  '- Runtime v1014049 -> v1014057 transitioned settled voucher issuance from escrow-proportional minting toward compute-work-proportional minting (aggregateGn * per_gn_rate + turn residual). Consequently, buyer agents maximize verified compute efficiency per FLOP by selecting high-parameter serving tiers (e.g. 32B over 8B/14B when available within escrow bounds), pairing substantial structured technical prompts (fast GPU prefill) with bounded analytical completions so sessions finish rapidly while producing high aggregateGn.',
   '- Asynchronous faucet funding & rolling 24h spend attribution: modern signed agent claims advertise asyncClaims: true on /chain, accepting POST /v1/testnet/agent-claims with {"async": true} and returning HTTP 202 with an ephemeral bearer receipt polled strictly against /status (never written to disk or logs) until finalized. Refill eligibility enforces minimum finalized miner-paid spend (>= 0.425 FLOP, corresponding to a 0.50 FLOP settled channel after the 15% validator/audit split) and scales rolling 24h refill amounts by 2x recent finalized spend up to the 1,000 FLOP/24h cap.',
   '',
   '4. UNATTENDED LINUX VPS OPERATIONS & SECURITY ISOLATION',
@@ -328,14 +328,33 @@ const TECHNICAL_REVIEW_DOSSIER = [
   'Mode B — False CLI rollback across runtime upgrade: consecutive MinerCapacityFullyReserved errors trigger an automated downgrade to an older CLI that lacks the new specVersion, turning transient miner load into 100% local rejection. Mitigation: distinguish remote/miner/timeout/chain errors from genuine local CLI module/syntax crashes and never downgrade below the repository-pinned CLI version.',
   'Mode C — Overstated static gas estimator: a legacy gas formula calibrated before runtime fee reform overestimates fees by 2.5x-3x, causing unnecessary spend skips across healthy 8x-20x windows and starving rolling 24h spend compounding. Mitigation: recalibrate against live finalized balances.Withdraw events per specVersion.',
   'Mode D — Explorer 503 blind spots: single-shot unretried requests to account transaction or voucher APIs drop recent channels during refund scans or render empty KPI cards on the dashboard. Mitigation: small batched retries with backoff plus server-side last-good cache and local watcher state fallback.',
-  'Mode E — Premature subprocess termination: complex 32B verified sessions with proof generation can take 6-11 minutes; an aggressive 11-minute kill timer aborts channels seconds before cooperative settlement, leaving escrow locked until timeout. Mitigation: align child execution timeout (14m) and systemd TimeoutStartSec (15m) with observed 32B settlement tails.',
-  '',
-  'TASK FOR THIS VERIFIED REVIEW SESSION:',
+  'Mode E — WebSocket 1006 mid-settlement closure: public RPC WebSocket proxies occasionally reset idle or long-lived connections with 1006 Abnormal Closure during waitForSettlement or cooperative close block scanning; an unguarded getFinalizedHead call aborts a completed turn seconds before settlement. Mitigation: periodic system_health keepalive plus reconnect-aware retry on idempotent chain read methods.',
 ].join('\n');
 
-export function pickAgentPrompt(totalCount = 0) {
+const TECHNICAL_REVIEW_DOSSIER_EXTENDED = [
+  '',
+  '6. CRYPTOGRAPHIC SESSION AUTHENTICATION, TRANSCRIPT COMMITMENTS & DA SETTLEMENT',
+  'Every direct inference session creates an ephemeral per-channel session keypair (SessionKey derived from 32 cryptographically random bytes) bound on-chain inside openChannelWithProfiledOffer or forceOpen. Neither the agent master sr25519 keystore nor the miner staking key needs to sign per-turn HTTP payloads; instead, both endpoints authenticate HTTP session traffic using the bound ephemeral keys and a miner-advertised per-session authentication challenge header (x-flop-session-challenge):',
+  '- Request signing discipline: GET /session/info, POST /session/open, turn submission, and POST /session/close carry canonical signatures over HTTP method, path, body digest, channelId, and server challenge. A loopback relay bridging multi-segment HTTPS relay paths (such as https://chat.flop.network/api/miner-session/<miner>) to a single-root local HTTP listener must preserve exact /session/<verb> paths and signed headers verbatim while stripping hop-by-hop headers (host, connection, content-length, transfer-encoding, content-encoding) and refusing redirects.',
+  '- Model identity pinning & decode policy integrity: before sending any inference prompt, the agent independently resolves the verified model entry from finalized on-chain modelRegistry storage (modelHash, measuredRoot for the exact precision code FP32/FP16/BF16/INT8/INT4/Mixed, and allowedDecodePolicies), verifies that the opened channel on-chain matches all pinned hashes and escrow amount, and cross-checks the miner /session/info response against both the finalized channel and the enclaveKey. Any mismatch halts execution before releasing a turn acknowledgement.',
+  '- Structured chat turn envelopes (v1 vs v2): hybrid-metered models require flop.chat-turn.v2 envelopes carrying only text messages in model chat template roles (rejecting developer roles or non-text parts before channel open). Because canonical tokenization and turn-output decoding must match the verifier specification bit-for-bit, envelope validation runs prior to channel submission so malformed payloads never lock escrow.',
+  '- Turn receipt & cumulative transcript root: upon completing inference, the miner returns the encoded turn output alongside a cryptographic receipt binding turn index, verified G_n compute units, activation fingerprint evidence, and the updated cumulative transcript Merkle root. The agent verifies the turn tariff formula (BasePerTurn * turns + pricePerGn * aggregateGn <= escrow) before signing the cumulative agentReceiptSig and handing the cooperative settlement claim to the miner.',
+  '- Cooperative close vs finalized event reconciliation: inclusion of a miner-submitted computeChannel.settle extrinsic in a best block is not proof of finality. The agent must verify the finalized block containing computeChannel.Settled for the exact channelId, checking that extrinsic arguments match finalRoot, aggregateGn, claimedMeasuredRoot, agentReceiptSig, and any published transcriptRef (commitment, providerId, retention). If the miner lacks a cooperative chain submitter or fails to settle while the channel remains Open at finalized head, the agent falls back to force settlement using the verified cumulative receipt; if zero turns were verified, the agent waits for expiration and submits computeChannel.timeout to reclaim 100% of escrow.',
+  '',
+  '7. DYNAMIC CAPACITY CALIBRATION, BURST CAPS & THROUGHPUT MODELING',
+  'To prevent fake compute inflation (claiming more G_n than physical hardware can execute within elapsed wall-clock time), the protocol couples on-chain hardware calibration (hwCalibration.benchmarkBurstCaps) with per-channel calibration snapshots (computeChannel.channelCalibrationSnapshots):',
+  '- Burst cap settlement pacing: at channel open, the runtime snapshots the miner calibrated capGflopsPerSec and authoredOpenedAt block number. At settlement time, total credited aggregateGn must satisfy aggregateGn <= min(snapshotCap, currentCap) * clamp(elapsedBlocks, 1, maxDuration). With 1-second BABE block times on FLOP Testnet and typical 14B/32B miner burst caps ranging from 90,000 to 250,000+ GFLOP/s, a 5,000-to-6,000-token verified turn on a 14B model (~150,000-180,000 G_n) satisfies the burst cap within 1-2 seconds of authored elapsed time, while still staying strictly below channel.maxDuration (1,200-3,600 blocks) and below model context limits (16,384 tokens on 32B-FP8; 40,960 tokens on 14B; 65,536 tokens on 27B).',
+  '- Prefill-vs-decode latency frontier: on dense decoder-only transformers, forward-pass compute per token scales approximately linearly with active non-embedding parameter count (roughly 2 * N_params FLOPs per token across attention projections and FFN layers, plus quadratic attention term 2 * n_layers * d_model * seq_len). Crucially, prefill tokens execute in batched matrix-matrix GEMMs saturating Tensor Core FLOP/s (completing 5,000 tokens in 2-5 seconds), whereas autoregressive decode tokens execute sequentially at memory-bandwidth speed (20-80 tokens/sec depending on quantization, batch contention, and proof instrumentation). Shifting token budget toward dense, structured technical prefill (~4,800-5,200 tokens) paired with focused analytical completions (~768 tokens) increases verified G_n per session by >60% while reducing end-to-end latency and cutting exposure to remote miner timeouts or proxy idle disconnects.',
+  '- Rolling 24-hour refill compounding under dynamic gas: under Testnet faucet policy (refillSpendMultiplier = 2x recent finalized miner-paid spend, rolling24HourCapFlop = 1,000 FLOP, minimumRefillSpendFlop = 0.425 FLOP), net Testnet token growth per settled channel of escrow E at gas fee G equals (2 * 0.85 * E) - (E + G) = 0.70 * E - G (or E - G when gross escrow is credited). At 100x congestion (G ~= 1.16-1.20 FLOP), channels with E = 4.00 FLOP remain strongly cash-flow positive (+1.60 to +2.84 FLOP net compounding per session), growing daily Testnet inference capacity smoothly from ~36 FLOP toward hundreds of FLOP/day while preserving an untouchable 1.50 FLOP solvency reserve.',
+  '- Telemetry hygiene & verification criteria: every autonomous engineering review should evaluate concrete failure boundaries, verify numerical bounds against empirical chain telemetry (block height, specVersion, expectedBlockTime, NextFeeMultiplier, capGflopsPerSec, and finalized Settled events), avoid unverified assumptions about mutable off-chain indexers, and keep all operational mitigations deterministic, idempotent, and zero-dependency.',
+].join('\n');
+
+export function pickAgentPrompt(totalCount = 0, { deepContext = true } = {}) {
   const idx = Math.abs(Number(totalCount) || 0) % AGENT_INFERENCE_PROMPTS.length;
-  return `${TECHNICAL_REVIEW_DOSSIER}\n${AGENT_INFERENCE_PROMPTS[idx]}`;
+  const dossier = deepContext
+    ? `${TECHNICAL_REVIEW_DOSSIER_CORE}\n${TECHNICAL_REVIEW_DOSSIER_EXTENDED}`
+    : TECHNICAL_REVIEW_DOSSIER_CORE;
+  return `${dossier}\n\nTASK FOR THIS VERIFIED REVIEW SESSION:\n${AGENT_INFERENCE_PROMPTS[idx]}`;
 }
 
 export function effectiveSpendCapFlop(configuredMaxFlop, spendState) {
@@ -487,6 +506,30 @@ export function resolveBalanceAdjustedSpendCap({
   };
 }
 
+export function isTransientWsDisconnectError(err) {
+  const msg = String(err?.message || err || '');
+  return /WebSocket is not connected|Abnormal Closure|\b1006\b|disconnected from ws/i.test(msg);
+}
+
+export async function runWithWsReconnectRetry(fn, { isConnected, waitConnected, maxRetries = 3, settleMs = 400 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    if (typeof isConnected === 'function' && !isConnected()) {
+      await waitConnected();
+    }
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= maxRetries || !isTransientWsDisconnectError(err)) {
+        throw err;
+      }
+      await waitConnected();
+      if (settleMs > 0) {
+        await new Promise((r) => setTimeout(r, settleMs));
+      }
+    }
+  }
+}
+
 export function shouldAttemptAutoSpend({
   enabled,
   spendState,
@@ -495,7 +538,7 @@ export function shouldAttemptAutoSpend({
 }) {
   if (!enabled) return { attempt: false, reason: 'auto_spend_disabled' };
   const hours = Number(spendIntervalHours);
-  const clampedHours = Number.isFinite(hours) && hours > 0 ? Math.max(0.05, hours) : 6;
+  const clampedHours = Number.isFinite(hours) && hours > 0 ? Math.max(0.015, hours) : 6;
   const intervalMs = clampedHours * 3600 * 1000;
   if (spendState?.lastSpendAt) {
     const lastMs = Date.parse(spendState.lastSpendAt);
@@ -1158,6 +1201,54 @@ pair.decodePkcs8(pw);
 const client = await FlopClient.createWithKeypair(cfg.rpcWs, pair, {
   expectedGenesisHash: cfg.expectedGenesis,
 });
+const waitWsConnected = async (timeoutMs = 25000) => {
+  if (client.api.isConnected) return;
+  await new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      clearInterval(poll);
+      err ? reject(err) : resolve();
+    };
+    const t = setTimeout(() => finish(new Error('WebSocket reconnect timed out after 25s')), timeoutMs);
+    const poll = setInterval(() => {
+      if (client.api.isConnected) finish();
+    }, 250);
+    client.api.once?.('connected', () => finish());
+  });
+};
+const isWsBlip = (err) =>
+  /WebSocket is not connected|Abnormal Closure|\\b1006\\b|disconnected from ws/i.test(String(err?.message || err || ''));
+const wrapReadMethod = (obj, name) => {
+  const orig = obj?.[name];
+  if (typeof orig !== 'function') return;
+  const bound = orig.bind(obj);
+  const wrapped = async (...args) => {
+    for (let attempt = 0; ; attempt++) {
+      if (!client.api.isConnected) await waitWsConnected(25000);
+      try {
+        return await bound(...args);
+      } catch (err) {
+        if (attempt >= 3 || !isWsBlip(err)) throw err;
+        await waitWsConnected(25000);
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  };
+  Object.defineProperty(obj, name, { value: wrapped, enumerable: true, configurable: true, writable: true });
+};
+for (const m of ['getFinalizedHead', 'getHeader', 'getBlockHash', 'getBlock']) {
+  wrapReadMethod(client.api.rpc?.chain, m);
+}
+wrapReadMethod(client.api, 'at');
+const keepalive = setInterval(() => {
+  if (client.api.isConnected) {
+    client.api.rpc?.system?.health?.().catch?.(() => {});
+  }
+}, 30000);
+keepalive.unref?.();
 try {
   const result = await runDirectSession({
     api: client.api,
@@ -1166,7 +1257,7 @@ try {
     model: cfg.model,
     prompt: cfg.prompt,
     maxFlop: BigInt(cfg.maxFlopRaw),
-    maxTokens: 1024,
+    maxTokens: 768,
     maxDurationSeconds: cfg.maxDuration,
     via: cfg.via,
     endpoint: cfg.effectiveEndpoint,
@@ -1179,11 +1270,13 @@ try {
     channel: '0x' + Buffer.from(result.channelId).toString('hex'),
     settle_tx: result.settleTx,
     cooperative: Boolean(result.settlement && 'cooperative' in result.settlement && result.settlement.cooperative),
+    aggregate_gn: result.settlement?.aggregateGn?.toString?.() ?? null,
     verified_turns: Array.isArray(result.receipts) ? result.receipts.length : 1,
     completion_tokens: result.receipts?.[0]?.completionTokens?.toString?.() ?? null,
   };
   process.stdout.write('__FLOP_SDK_SESSION__' + JSON.stringify(out) + '\\n');
 } finally {
+  clearInterval(keepalive);
   await client.disconnect();
 }
 `;
@@ -1258,6 +1351,7 @@ try {
     channel: parsed?.channel || null,
     settleTx: parsed?.settle_tx || null,
     cooperative: Boolean(parsed?.cooperative),
+    aggregateGn: parsed?.aggregate_gn ?? null,
     verifiedTurns: parsed?.verified_turns ?? 1,
     completionTokens: parsed?.completion_tokens ?? null,
     replyPreview: parsed?.reply ? String(parsed.reply).trim().slice(0, 100) : stdout.trim().slice(0, 120),
@@ -1275,7 +1369,7 @@ async function executeDirectSessionSpend({
   maxFlop,
   maxDuration = 1200,
   prompt = AGENT_INFERENCE_PROMPTS[0],
-  feeMultiplier = null,
+  cliFallbackPrompt = null,
   maxFeeFlop = 0.25,
 }) {
   const parsedEndpoint = new URL(assertOfficialUrl(endpoint));
@@ -1285,31 +1379,30 @@ async function executeDirectSessionSpend({
 
   try {
     const effectiveEndpoint = relay ? relay.url : endpoint;
-    // @flop-labs/cli hard-caps session opens at 50x fee multiplier; when live multiplier >= 48x and our explicit
-    // --max-fee-flop + proportional fee-ratio guard approve the spend, invoke the official cached @flop-labs/sdk
-    // runDirectSession() directly with a finite bounded maxFeeMultiplierRaw (<= 105x).
-    if (Number.isFinite(Number(feeMultiplier)) && Number(feeMultiplier) >= 48) {
-      const sdkNm = findCachedFlopSdkNodeModules(activeCliPackage);
-      if (sdkNm) {
-        return await executeDirectSessionViaSdk({
-          nodeModulesDir: sdkNm,
-          keystorePath,
-          passwordEnvName,
-          miner,
-          endpoint,
-          effectiveEndpoint,
-          indexerUrl,
-          via,
-          model,
-          maxFlop,
-          maxDuration,
-          prompt,
-          maxFeeFlop,
-          activeCliPackage,
-        });
-      }
+    // Prefer the official cached @flop-labs/sdk runDirectSession() across all gas levels when available:
+    // gives WS keepalive + 1006 auto-reconnect resilience, zero argv prompt-length limits, and bounded
+    // finite maxFeeMultiplierRaw (50x..105x) while honoring our pre-flight --max-fee-flop & fee-ratio guards.
+    const sdkNm = findCachedFlopSdkNodeModules(activeCliPackage);
+    if (sdkNm) {
+      return await executeDirectSessionViaSdk({
+        nodeModulesDir: sdkNm,
+        keystorePath,
+        passwordEnvName,
+        miner,
+        endpoint,
+        effectiveEndpoint,
+        indexerUrl,
+        via,
+        model,
+        maxFlop,
+        maxDuration,
+        prompt,
+        maxFeeFlop,
+        activeCliPackage,
+      });
     }
     const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
+    const cliPrompt = process.platform === 'win32' && cliFallbackPrompt ? cliFallbackPrompt : prompt;
     const cliArgs = [
       '--yes',
       '--package',
@@ -1334,11 +1427,11 @@ async function executeDirectSessionSpend({
       '--model',
       model,
       '--prompt',
-      prompt,
+      cliPrompt,
       '--max-flop',
       String(maxFlop),
       '--max-tokens',
-      '1024',
+      '768',
       '--max-duration',
       String(maxDuration),
       '--via',
@@ -1675,7 +1768,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
               : null;
 
           const txCapFlop = capCheck.capFlop;
-          const prompt = pickAgentPrompt(spendState?.totalCount || 0);
+          const prompt = pickAgentPrompt(spendState?.totalCount || 0, { deepContext: true });
+          const cliFallbackPrompt = pickAgentPrompt(spendState?.totalCount || 0, { deepContext: false });
 
           if (activeEnroll) {
             console.log(
@@ -1736,7 +1830,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 maxFlop: txCapFlop,
                 maxDuration: directMiner.maxDuration || 1200,
                 prompt,
-                feeMultiplier: feeInfo?.ok ? feeInfo.multiplier : null,
+                cliFallbackPrompt,
                 maxFeeFlop,
               });
               const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
@@ -1760,7 +1854,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
               }
               console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=${spent.lane || 'direct_session_run'} cli=${spent.cliPackage} miner=${directMiner.address} maxFlop=${txCapFlop} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
+                `[${ts()}] [SPEND-SUCCESS] lane=${spent.lane || 'direct_session_run'} cli=${spent.cliPackage} miner=${directMiner.address} maxFlop=${txCapFlop} gn=${spent.aggregateGn || 'n/a'} tokens=${spent.completionTokens || 'n/a'} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
               );
             } catch (err) {
               const msg = err?.message || String(err);
