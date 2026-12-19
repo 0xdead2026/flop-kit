@@ -768,6 +768,36 @@ export function selectChatMinerRelayRoute(json, { totalCount = 0, nowMs = Date.n
   }));
 }
 
+export function isZeroGasOfferMissError(err) {
+  const msg = String(err?.message || err || '');
+  return /no live signed offer matches|No channel was submitted|nothing was submitted/i.test(msg);
+}
+
+export function mergeDirectMinerCandidates(groups = [], defaultModel = 'qwen/qwen3-8b', maxCount = 8) {
+  const seen = new Set();
+  const merged = [];
+  for (const group of groups || []) {
+    const items = Array.isArray(group) ? group : group ? [group] : [];
+    for (const item of items) {
+      if (!item || typeof item.address !== 'string' || item.address.length < 20 || typeof item.endpoint !== 'string') {
+        continue;
+      }
+      if (seen.has(item.address)) continue;
+      seen.add(item.address);
+      merged.push({
+        address: item.address,
+        endpoint: item.endpoint,
+        indexerUrl: item.indexerUrl || OFFICIAL_LINKS.mailboxTestnet,
+        via: item.via || 'offer',
+        model: item.model || defaultModel,
+        maxDuration: item.maxDuration || 1200,
+      });
+      if (merged.length >= maxCount) return merged;
+    }
+  }
+  return merged;
+}
+
 export async function probeChatMinerRelay({ totalCount = 0, maxFlop = null, timeoutMs = 15000 } = {}) {
   const url = assertOfficialUrl('https://chat.flop.network/api/miner-relay');
   const controller = new AbortController();
@@ -775,34 +805,38 @@ export async function probeChatMinerRelay({ totalCount = 0, maxFlop = null, time
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { 'User-Agent': 'flop-kit/1.12.0', Accept: 'application/json' },
+      headers: { 'User-Agent': 'flop-kit/1.21.0', Accept: 'application/json' },
       signal: controller.signal,
     });
-    if (!res.ok) return { ok: false, statusCode: res.status, routeCount: 0, miner: null };
+    if (!res.ok) return { ok: false, statusCode: res.status, routeCount: 0, miner: null, miners: [] };
     const json = await res.json().catch(() => null);
     const ordered = selectChatMinerRelayRoute(json, { totalCount, maxFlop });
     const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
-    // Liveness pre-check: confirm the miner answers POST /session/info-proof with matching Testnet genesis before opening a channel
-    for (const candidate of ordered.slice(0, 8)) {
-      try {
-        const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.9.0' },
-          body: JSON.stringify({ challenge: '0'.repeat(64) }),
-          signal: AbortSignal.timeout(5000),
-        });
-        if (!proofRes.ok) continue;
-        const proof = await proofRes.json().catch(() => null);
-        if (String(proof?.genesis_hash || '').replace(/^0x/i, '').toLowerCase() === expectedGenesis) {
-          return { ok: true, statusCode: res.status, routeCount: ordered.length, miner: candidate };
+    // Parallel liveness pre-check: confirm live relay miners answer POST /session/info-proof with matching Testnet genesis
+    const checked = await Promise.all(
+      ordered.slice(0, 8).map(async (candidate) => {
+        try {
+          const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.21.0' },
+            body: JSON.stringify({ challenge: '0'.repeat(64) }),
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!proofRes.ok) return null;
+          const proof = await proofRes.json().catch(() => null);
+          if (String(proof?.genesis_hash || '').replace(/^0x/i, '').toLowerCase() === expectedGenesis) {
+            return candidate;
+          }
+          return null;
+        } catch {
+          return null;
         }
-      } catch {
-        // try next live route
-      }
-    }
-    return { ok: true, statusCode: res.status, routeCount: ordered.length, miner: null };
+      })
+    );
+    const liveMiners = checked.filter(Boolean);
+    return { ok: true, statusCode: res.status, routeCount: ordered.length, miner: liveMiners[0] || null, miners: liveMiners };
   } catch (err) {
-    return { ok: false, statusCode: 0, routeCount: 0, miner: null, error: err?.message || String(err) };
+    return { ok: false, statusCode: 0, routeCount: 0, miner: null, miners: [], error: err?.message || String(err) };
   } finally {
     clearTimeout(timer);
   }
@@ -892,22 +926,23 @@ export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount 
   return [...all.slice(offset), ...all.slice(0, offset)];
 }
 
-export async function probeMailboxRelayFallback(
+export async function probeMailboxRelayCandidates(
   mailboxJson,
   gwModels = [],
-  { totalCount = 0, maxFlop = null, maxCandidates = 60 } = {}
+  { totalCount = 0, maxFlop = null, maxCandidates = 60, maxLive = 6 } = {}
 ) {
   const candidates = extractMailboxRelayCandidates(mailboxJson, gwModels, { totalCount, maxFlop }).slice(0, maxCandidates);
-  if (!candidates.length) return null;
+  if (!candidates.length) return [];
   const expectedGenesis = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
-  for (let i = 0; i < candidates.length; i += 10) {
+  const liveMiners = [];
+  for (let i = 0; i < candidates.length && liveMiners.length < maxLive; i += 10) {
     const batch = candidates.slice(i, i + 10);
     const hits = await Promise.all(
       batch.map(async (candidate) => {
         try {
           const proofRes = await fetch(assertOfficialUrl(`${candidate.endpoint}/session/info-proof`), {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.11.0' },
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'flop-kit/1.21.0' },
             body: JSON.stringify({ challenge: '0'.repeat(64) }),
             signal: AbortSignal.timeout(4500),
           });
@@ -922,10 +957,25 @@ export async function probeMailboxRelayFallback(
         }
       })
     );
-    const live = hits.find(Boolean);
-    if (live) return live;
+    for (const hit of hits) {
+      if (hit && liveMiners.length < maxLive) liveMiners.push(hit);
+    }
   }
-  return null;
+  return liveMiners;
+}
+
+export async function probeMailboxRelayFallback(
+  mailboxJson,
+  gwModels = [],
+  { totalCount = 0, maxFlop = null, maxCandidates = 60 } = {}
+) {
+  const hits = await probeMailboxRelayCandidates(mailboxJson, gwModels, {
+    totalCount,
+    maxFlop,
+    maxCandidates,
+    maxLive: 1,
+  });
+  return hits[0] || null;
 }
 
 export async function probeMailboxOffers(timeoutMs = 10000, gwModels = [], pageCount = 4) {
@@ -1166,14 +1216,8 @@ async function executeDirectSessionViaSdk({
   nodeModulesDir,
   keystorePath,
   passwordEnvName,
-  miner,
-  endpoint,
-  effectiveEndpoint,
-  indexerUrl,
-  via,
-  model,
+  candidates,
   maxFlop,
-  maxDuration,
   prompt,
   maxFeeFlop,
   activeCliPackage,
@@ -1181,6 +1225,8 @@ async function executeDirectSessionViaSdk({
   const maxFeeMultiplierRawStr = computeSdkMaxFeeMultiplierRaw(maxFeeFlop);
   const maxFlopRawStr = (BigInt(Math.round(Number(maxFlop) * 1e6)) * 10n ** 12n).toString();
   const sdkUrl = pathToFileURL(path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'index.js')).href;
+  const capPath = path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'compute-channel', 'capacity-reservation.js');
+  const capUrl = fs.existsSync(capPath) ? pathToFileURL(capPath).href : null;
   const keyringUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'keyring', 'index.js')).href;
   const cryptoUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'util-crypto', 'index.js')).href;
 
@@ -1189,11 +1235,13 @@ import fs from 'node:fs';
 const cfg = JSON.parse(process.env.FLOP_SDK_SESSION_CFG);
 const pw = process.env[cfg.passwordEnvName] || '';
 if (!pw) throw new Error('Missing passphrase env var: ' + cfg.passwordEnvName);
-const [{ FlopClient, runDirectSession }, { Keyring }, { cryptoWaitReady }] = await Promise.all([
+const [{ FlopClient, runDirectSession }, { Keyring }, { cryptoWaitReady }, capMod] = await Promise.all([
   import(cfg.sdkUrl),
   import(cfg.keyringUrl),
   import(cfg.cryptoUrl),
+  cfg.capUrl ? import(cfg.capUrl).catch(() => null) : Promise.resolve(null),
 ]);
+const readMinerCapacity = typeof capMod?.readMinerCapacity === 'function' ? capMod.readMinerCapacity : null;
 await cryptoWaitReady();
 const ks = JSON.parse(fs.readFileSync(cfg.keystorePath, 'utf8'));
 const pair = new Keyring({ type: 'sr25519' }).addFromJson(ks);
@@ -1221,6 +1269,8 @@ const waitWsConnected = async (timeoutMs = 25000) => {
 };
 const isWsBlip = (err) =>
   /WebSocket is not connected|Abnormal Closure|\\b1006\\b|disconnected from ws/i.test(String(err?.message || err || ''));
+const isZeroGasSkip = (err) =>
+  /no live signed offer matches|No channel was submitted|nothing was submitted/i.test(String(err?.message || err || ''));
 const wrapReadMethod = (obj, name) => {
   const orig = obj?.[name];
   if (typeof orig !== 'function') return;
@@ -1250,31 +1300,69 @@ const keepalive = setInterval(() => {
 }, 30000);
 keepalive.unref?.();
 try {
-  const result = await runDirectSession({
-    api: client.api,
-    signer: client.signer,
-    miner: cfg.miner,
-    model: cfg.model,
-    prompt: cfg.prompt,
-    maxFlop: BigInt(cfg.maxFlopRaw),
-    maxTokens: 768,
-    maxDurationSeconds: cfg.maxDuration,
-    via: cfg.via,
-    endpoint: cfg.effectiveEndpoint,
-    indexerUrl: cfg.indexerUrl,
-    maxFeeMultiplierRaw: BigInt(cfg.maxFeeMultiplierRaw),
-  });
-  const out = {
-    reply: result.reply,
-    miner: result.miner,
-    channel: '0x' + Buffer.from(result.channelId).toString('hex'),
-    settle_tx: result.settleTx,
-    cooperative: Boolean(result.settlement && 'cooperative' in result.settlement && result.settlement.cooperative),
-    aggregate_gn: result.settlement?.aggregateGn?.toString?.() ?? null,
-    verified_turns: Array.isArray(result.receipts) ? result.receipts.length : 1,
-    completion_tokens: result.receipts?.[0]?.completionTokens?.toString?.() ?? null,
-  };
-  process.stdout.write('__FLOP_SDK_SESSION__' + JSON.stringify(out) + '\\n');
+  let reservedCount = 0;
+  let noOfferCount = 0;
+  const skippedDetails = [];
+  for (const cand of cfg.candidates) {
+    // Zero-gas on-chain capacity pre-flight: mirrors pallet_compute_channel::reserve_capacity so we never burn 100x gas on D-0542
+    if (readMinerCapacity) {
+      const cap = await readMinerCapacity(client.api, cand.address).catch(() => null);
+      if (cap && cap.fits === false) {
+        reservedCount += 1;
+        skippedDetails.push({ miner: cand.address, model: cand.model, reason: cap.reason || 'fully_reserved' });
+        continue;
+      }
+    }
+    try {
+      const sessionOpts = {
+        api: client.api,
+        signer: client.signer,
+        miner: cand.address,
+        model: cand.model,
+        prompt: cfg.prompt,
+        maxFlop: BigInt(cfg.maxFlopRaw),
+        maxTokens: 768,
+        via: cand.via,
+        endpoint: cand.effectiveEndpoint,
+        indexerUrl: cand.indexerUrl,
+        maxFeeMultiplierRaw: BigInt(cfg.maxFeeMultiplierRaw),
+      };
+      // For via='offer', omit maxDurationSeconds so valid signed offers with any duration (e.g. 600-3600 blocks) match cleanly
+      if (cand.via !== 'offer' && cand.maxDuration) {
+        sessionOpts.maxDurationSeconds = cand.maxDuration;
+      }
+      const result = await runDirectSession(sessionOpts);
+      const out = {
+        reply: result.reply,
+        miner: result.miner || cand.address,
+        model: cand.model,
+        endpoint: cand.endpoint,
+        channel: '0x' + Buffer.from(result.channelId).toString('hex'),
+        settle_tx: result.settleTx,
+        cooperative: Boolean(result.settlement && 'cooperative' in result.settlement && result.settlement.cooperative),
+        aggregate_gn: result.settlement?.aggregateGn?.toString?.() ?? null,
+        verified_turns: Array.isArray(result.receipts) ? result.receipts.length : 1,
+        completion_tokens: result.receipts?.[0]?.completionTokens?.toString?.() ?? null,
+        skipped_before_hit: skippedDetails.length,
+      };
+      process.stdout.write('__FLOP_SDK_SESSION__' + JSON.stringify(out) + '\\n');
+      return;
+    } catch (err) {
+      if (isZeroGasSkip(err)) {
+        noOfferCount += 1;
+        skippedDetails.push({ miner: cand.address, model: cand.model, reason: 'no_matching_offer' });
+        continue;
+      }
+      throw err;
+    }
+  }
+  process.stdout.write('__FLOP_SDK_SKIP__' + JSON.stringify({
+    skipped: true,
+    checked: cfg.candidates.length,
+    reserved_count: reservedCount,
+    no_offer_count: noOfferCount,
+    details: skippedDetails.slice(0, 6),
+  }) + '\\n');
 } finally {
   clearInterval(keepalive);
   await client.disconnect();
@@ -1283,20 +1371,16 @@ try {
 
   const cfg = {
     sdkUrl,
+    capUrl,
     keyringUrl,
     cryptoUrl,
     rpcWs: NETWORKS.testnet.rpcWs,
     expectedGenesis: NETWORKS.testnet.expectedGenesis,
     keystorePath,
     passwordEnvName,
-    miner,
-    model,
+    candidates,
     prompt,
     maxFlopRaw: maxFlopRawStr,
-    maxDuration,
-    via,
-    effectiveEndpoint,
-    indexerUrl,
     maxFeeMultiplierRaw: maxFeeMultiplierRawStr,
   };
 
@@ -1337,16 +1421,32 @@ try {
     throw new Error((stderr || stdout || `exit ${exitCode}`).trim().slice(0, 350));
   }
 
+  const skipMarker = '__FLOP_SDK_SKIP__';
+  const skipLine = stdout.split(/\r?\n/).find((l) => l.startsWith(skipMarker));
+  if (skipLine) {
+    const skip = JSON.parse(skipLine.slice(skipMarker.length));
+    return {
+      skipped: true,
+      lane: 'direct_session_sdk',
+      cliPackage: activeCliPackage,
+      checked: skip.checked ?? candidates.length,
+      reservedCount: skip.reserved_count ?? 0,
+      noOfferCount: skip.no_offer_count ?? 0,
+      details: skip.details || [],
+    };
+  }
+
   const marker = '__FLOP_SDK_SESSION__';
   const line = stdout.split(/\r?\n/).find((l) => l.startsWith(marker));
   const parsed = line ? JSON.parse(line.slice(marker.length)) : null;
+  const primary = candidates[0];
 
   return {
     lane: 'direct_session_sdk',
     cliPackage: activeCliPackage,
-    miner,
-    endpoint,
-    model,
+    miner: parsed?.miner || primary.address,
+    endpoint: parsed?.endpoint || primary.endpoint,
+    model: parsed?.model || primary.model,
     maxFlop,
     channel: parsed?.channel || null,
     settleTx: parsed?.settle_tx || null,
@@ -1354,6 +1454,7 @@ try {
     aggregateGn: parsed?.aggregate_gn ?? null,
     verifiedTurns: parsed?.verified_turns ?? 1,
     completionTokens: parsed?.completion_tokens ?? null,
+    skippedBeforeHit: parsed?.skipped_before_hit ?? 0,
     replyPreview: parsed?.reply ? String(parsed.reply).trim().slice(0, 100) : stdout.trim().slice(0, 120),
   };
 }
@@ -1366,41 +1467,61 @@ async function executeDirectSessionSpend({
   indexerUrl = OFFICIAL_LINKS.mailboxTestnet,
   via = 'offer',
   model,
+  candidates = null,
   maxFlop,
   maxDuration = 1200,
   prompt = AGENT_INFERENCE_PROMPTS[0],
   cliFallbackPrompt = null,
   maxFeeFlop = 0.25,
 }) {
-  const parsedEndpoint = new URL(assertOfficialUrl(endpoint));
-  const needsLoopbackRelay = parsedEndpoint.pathname && parsedEndpoint.pathname !== '/';
-  const relay = needsLoopbackRelay ? await startLoopbackSessionRelay(endpoint) : null;
+  const rawList =
+    Array.isArray(candidates) && candidates.length
+      ? candidates
+      : [{ address: miner, endpoint, indexerUrl, via, model, maxDuration }];
   const activeCliPackage = resolveActiveCliPackage();
+  const sdkNm = findCachedFlopSdkNodeModules(activeCliPackage);
+  const relays = [];
 
   try {
-    const effectiveEndpoint = relay ? relay.url : endpoint;
-    // Prefer the official cached @flop-labs/sdk runDirectSession() across all gas levels when available:
-    // gives WS keepalive + 1006 auto-reconnect resilience, zero argv prompt-length limits, and bounded
-    // finite maxFeeMultiplierRaw (50x..105x) while honoring our pre-flight --max-fee-flop & fee-ratio guards.
-    const sdkNm = findCachedFlopSdkNodeModules(activeCliPackage);
     if (sdkNm) {
+      const prepared = [];
+      for (const cand of rawList.slice(0, 8)) {
+        const parsedEp = new URL(assertOfficialUrl(cand.endpoint));
+        const needsRelay = parsedEp.pathname && parsedEp.pathname !== '/';
+        let effectiveEndpoint = cand.endpoint;
+        if (needsRelay) {
+          const relay = await startLoopbackSessionRelay(cand.endpoint);
+          relays.push(relay);
+          effectiveEndpoint = relay.url;
+        }
+        prepared.push({
+          address: cand.address,
+          endpoint: cand.endpoint,
+          effectiveEndpoint,
+          indexerUrl: cand.indexerUrl || indexerUrl,
+          via: cand.via || via,
+          model: cand.model || model,
+          maxDuration: cand.maxDuration || maxDuration,
+        });
+      }
       return await executeDirectSessionViaSdk({
         nodeModulesDir: sdkNm,
         keystorePath,
         passwordEnvName,
-        miner,
-        endpoint,
-        effectiveEndpoint,
-        indexerUrl,
-        via,
-        model,
+        candidates: prepared,
         maxFlop,
-        maxDuration,
         prompt,
         maxFeeFlop,
         activeCliPackage,
       });
     }
+
+    const first = rawList[0];
+    const parsedEndpoint = new URL(assertOfficialUrl(first.endpoint));
+    const needsLoopbackRelay = parsedEndpoint.pathname && parsedEndpoint.pathname !== '/';
+    const relay = needsLoopbackRelay ? await startLoopbackSessionRelay(first.endpoint) : null;
+    if (relay) relays.push(relay);
+    const effectiveEndpoint = relay ? relay.url : first.endpoint;
     const execBin = process.platform === 'win32' ? 'cmd.exe' : 'npx';
     const cliPrompt = process.platform === 'win32' && cliFallbackPrompt ? cliFallbackPrompt : prompt;
     const cliArgs = [
@@ -1419,13 +1540,13 @@ async function executeDirectSessionSpend({
       'session',
       'run',
       '--miner',
-      miner,
+      first.address,
       '--endpoint',
       effectiveEndpoint,
       '--indexer',
-      indexerUrl,
+      first.indexerUrl || indexerUrl,
       '--model',
-      model,
+      first.model || model,
       '--prompt',
       cliPrompt,
       '--max-flop',
@@ -1433,9 +1554,9 @@ async function executeDirectSessionSpend({
       '--max-tokens',
       '768',
       '--max-duration',
-      String(maxDuration),
+      String(first.maxDuration || maxDuration),
       '--via',
-      via,
+      first.via || via,
       '--json',
     ];
     const execArgs = process.platform === 'win32' ? ['/d', '/s', '/c', 'npx', ...cliArgs] : cliArgs;
@@ -1484,9 +1605,9 @@ async function executeDirectSessionSpend({
     return {
       lane: 'direct_session_run',
       cliPackage: activeCliPackage,
-      miner,
-      endpoint,
-      model,
+      miner: first.address,
+      endpoint: first.endpoint,
+      model: first.model || model,
       maxFlop,
       channel: parsed?.channel || null,
       settleTx: parsed?.settle_tx || null,
@@ -1496,7 +1617,7 @@ async function executeDirectSessionSpend({
       replyPreview: parsed?.reply ? String(parsed.reply).trim().slice(0, 100) : stdout.trim().slice(0, 120),
     };
   } finally {
-    if (relay) await relay.close();
+    await Promise.all(relays.map((r) => r.close().catch(() => {})));
   }
 }
 
@@ -1729,23 +1850,28 @@ export async function runAutopilot(lang = 'en', options = {}) {
             findDirectOfferMiner(),
           ]);
 
-          let mailboxRelayMiner = null;
-          if (!relayProbe.miner && !mailboxProbe.miner && mailboxProbe.ok && mailboxProbe.rawJson) {
-            mailboxRelayMiner = await probeMailboxRelayFallback(
+          let mailboxRelayMiners = [];
+          const relayLiveMiners = Array.isArray(relayProbe.miners) && relayProbe.miners.length
+            ? relayProbe.miners
+            : relayProbe.miner
+              ? [relayProbe.miner]
+              : [];
+          if (relayLiveMiners.length < 5 && mailboxProbe.ok && mailboxProbe.rawJson) {
+            mailboxRelayMiners = await probeMailboxRelayCandidates(
               mailboxProbe.rawJson,
               gw?.models || [],
-              { totalCount: rotationIdx, maxFlop: capCheck.capFlop }
+              { totalCount: rotationIdx, maxFlop: capCheck.capFlop, maxCandidates: 40, maxLive: 5 }
             );
-            if (mailboxRelayMiner) {
+            if (mailboxRelayMiners.length && !relayLiveMiners.length) {
               console.log(
-                `[${ts()}] [ALERT] Mailbox->Relay fallback found live verified miner (${mailboxRelayMiner.address} · ${mailboxRelayMiner.model}) while /api/miner-relay returned HTTP ${relayProbe.statusCode || 0}!`
+                `[${ts()}] [ALERT] Mailbox->Relay fallback found ${mailboxRelayMiners.length} live verified miner(s) (lead: ${mailboxRelayMiners[0].address} · ${mailboxRelayMiners[0].model}) while /api/miner-relay returned HTTP ${relayProbe.statusCode || 0}!`
               );
             }
           }
 
-          if (relayProbe.ok && relayProbe.miner) {
+          if (relayProbe.ok && relayLiveMiners.length) {
             console.log(
-              `[${ts()}] [ALERT] FLOP Chat Miner Relay is LIVE (${relayProbe.routeCount} routes; verified live miner ${relayProbe.miner.address} · ${relayProbe.miner.model})!`
+              `[${ts()}] [ALERT] FLOP Chat Miner Relay is LIVE (${relayProbe.routeCount} routes; ${relayLiveMiners.length} live verified · lead ${relayLiveMiners[0].address} · ${relayLiveMiners[0].model})!`
             );
           }
           if (mailboxProbe.ok && mailboxProbe.miner) {
@@ -1759,7 +1885,13 @@ export async function runAutopilot(lang = 'en', options = {}) {
             );
           }
 
-          const directMiner = relayProbe.miner || mailboxRelayMiner || mailboxProbe.miner || fallbackMiner;
+          const defaultModel = gw?.models?.[0]?.id || 'qwen/qwen3-8b';
+          const candidateMiners = mergeDirectMinerCandidates(
+            [relayLiveMiners, mailboxRelayMiners, mailboxProbe.miner, fallbackMiner],
+            defaultModel,
+            8
+          );
+          const directMiner = candidateMiners[0] || null;
 
           const activeEnroll = brokerProbe.enrollOpen
             ? { open: true, message: brokerProbe.message, baseUrl: brokerProbe.baseUrl }
@@ -1814,9 +1946,9 @@ export async function runAutopilot(lang = 'en', options = {}) {
               console.log(`[${ts()}] [SPEND-ERR] gateway: ${msg}`);
             }
           } else if (directMiner) {
-            const targetModel = directMiner.model || gw?.models?.[0]?.id || 'qwen/qwen3-8b';
+            const targetModel = directMiner.model || defaultModel;
             console.log(
-              `[${ts()}] [ALERT] Public direct-offer miner found (${directMiner.address} @ ${directMiner.endpoint})! Running ${txCapFlop} FLOP session via ${activeCliPackage}...`
+              `[${ts()}] [ALERT] Public direct-offer pool ready (${candidateMiners.length} live candidate(s); lead ${directMiner.address} · ${targetModel})! Checking on-chain capacity (0 gas) & running ${txCapFlop} FLOP session via ${activeCliPackage}...`
             );
             try {
               const spent = await executeDirectSessionSpend({
@@ -1827,35 +1959,42 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 indexerUrl: directMiner.indexerUrl || OFFICIAL_LINKS.mailboxTestnet,
                 via: directMiner.via || 'offer',
                 model: targetModel,
+                candidates: candidateMiners,
                 maxFlop: txCapFlop,
                 maxDuration: directMiner.maxDuration || 1200,
                 prompt,
                 cliFallbackPrompt,
                 maxFeeFlop,
               });
-              const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
-              const estGasUsed = feeInfo?.ok ? feeInfo.estimatedGasFlop : 0.055;
-              saveSpendState(keystoreAddress, {
-                ...spent,
-                address: keystoreAddress,
-                lastSpendAt: new Date().toISOString(),
-                totalCount: (spendState?.totalCount || 0) + 1,
-                consecutiveErrors: 0,
-                lastError: null,
-                ...(Number.isFinite(Number(prevEst))
-                  ? {
-                      lastKnownFreeFlop: Math.max(0, Number(prevEst) - txCapFlop - estGasUsed),
-                      lastKnownBalanceAt: balance?.ok ? new Date().toISOString() : spendState?.lastKnownBalanceAt || new Date().toISOString(),
-                    }
-                  : {}),
-              });
-              const savedClaim = loadSavedClaimState(keystoreAddress);
-              if (savedClaim && (savedClaim.status === 'agent_spend_missing' || savedClaim.status === 'rollover_spend_required')) {
-                saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
+              if (spent?.skipped) {
+                console.log(
+                  `[${ts()}] [SPEND-WAIT] zero_gas_preflight_skip (checked=${spent.checked}, fully_reserved=${spent.reservedCount}, no_offer=${spent.noOfferCount}; 0.0000 FLOP gas spent)`
+                );
+              } else {
+                const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
+                const estGasUsed = feeInfo?.ok ? feeInfo.estimatedGasFlop : 0.055;
+                saveSpendState(keystoreAddress, {
+                  ...spent,
+                  address: keystoreAddress,
+                  lastSpendAt: new Date().toISOString(),
+                  totalCount: (spendState?.totalCount || 0) + 1,
+                  consecutiveErrors: 0,
+                  lastError: null,
+                  ...(Number.isFinite(Number(prevEst))
+                    ? {
+                        lastKnownFreeFlop: Math.max(0, Number(prevEst) - txCapFlop - estGasUsed),
+                        lastKnownBalanceAt: balance?.ok ? new Date().toISOString() : spendState?.lastKnownBalanceAt || new Date().toISOString(),
+                      }
+                    : {}),
+                });
+                const savedClaim = loadSavedClaimState(keystoreAddress);
+                if (savedClaim && (savedClaim.status === 'agent_spend_missing' || savedClaim.status === 'rollover_spend_required')) {
+                  saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
+                }
+                console.log(
+                  `[${ts()}] [SPEND-SUCCESS] lane=${spent.lane || 'direct_session_run'} cli=${spent.cliPackage} miner=${spent.miner || directMiner.address} model=${spent.model || targetModel} maxFlop=${txCapFlop} gn=${spent.aggregateGn || 'n/a'} tokens=${spent.completionTokens || 'n/a'} skippedBeforeHit=${spent.skippedBeforeHit ?? 0} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
+                );
               }
-              console.log(
-                `[${ts()}] [SPEND-SUCCESS] lane=${spent.lane || 'direct_session_run'} cli=${spent.cliPackage} miner=${directMiner.address} maxFlop=${txCapFlop} gn=${spent.aggregateGn || 'n/a'} tokens=${spent.completionTokens || 'n/a'} settleTx=${spent.settleTx || 'n/a'} cooperative=${spent.cooperative} txCount=${(spendState?.totalCount || 0) + 1}`
-              );
             } catch (err) {
               const msg = err?.message || String(err);
               saveSpendState(keystoreAddress, {

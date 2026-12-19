@@ -228,6 +228,61 @@ function readLocalWatcherSnapshot(address) {
   }
 }
 
+export function mergeSavedClaimIntoSummary(summary, savedClaim) {
+  if (!summary || !savedClaim) return summary;
+  const okStatuses = new Set(['finalized', 'confirmed', 'completed', 'included', 'ok']);
+  const amount = Number(savedClaim.amountFlop);
+  const hash = String(savedClaim.txHash || '').trim();
+  if (!okStatuses.has(String(savedClaim.status || '').toLowerCase()) || !hash || !Number.isFinite(amount) || amount <= 0) {
+    return summary;
+  }
+  const existing = Array.isArray(summary.claims) ? summary.claims : [];
+  if (existing.some((c) => String(c?.hash || '').toLowerCase() === hash.toLowerCase())) {
+    return summary;
+  }
+  const mergedClaims = [
+    {
+      timestamp: savedClaim.lastGrantAt || savedClaim.updatedAt || null,
+      flop: amount,
+      hash,
+      sender: 'faucet_local_receipt',
+    },
+    ...existing,
+  ].slice(0, 20);
+  const totalClaimedFlop =
+    summary.totalClaimedFlop !== null && Number.isFinite(Number(summary.totalClaimedFlop))
+      ? Number(summary.totalClaimedFlop) + amount
+      : amount;
+  const claimCount =
+    summary.claimCount !== null && Number.isFinite(Number(summary.claimCount))
+      ? Number(summary.claimCount) + 1
+      : mergedClaims.length;
+  const heldFlop =
+    summary.freeFlop !== null && Number.isFinite(Number(summary.freeFlop))
+      ? Number(summary.freeFlop) + (Number(summary.reservedFlop) || 0)
+      : null;
+  const totalOutflowFlop =
+    heldFlop !== null ? Math.max(0, totalClaimedFlop - heldFlop) : summary.totalOutflowFlop;
+  const estimatedGasFeesFlop =
+    totalOutflowFlop !== null && summary.agentVoucherFlop !== null
+      ? Math.max(0, totalOutflowFlop - Number(summary.agentVoucherFlop))
+      : summary.estimatedGasFeesFlop;
+  const yieldPct =
+    totalOutflowFlop !== null && totalOutflowFlop > 0 && summary.agentVoucherFlop !== null
+      ? Number(Math.min(100, (Number(summary.agentVoucherFlop) / totalOutflowFlop) * 100).toFixed(1))
+      : summary.yieldPct;
+  return {
+    ...summary,
+    claimCount,
+    totalClaimedFlop,
+    claims: mergedClaims,
+    totalOutflowFlop,
+    estimatedGasFeesFlop,
+    yieldPct,
+    localClaimMerged: true,
+  };
+}
+
 export function applyWatcherWalletFallback(summary, watcherState) {
   if (!summary || !watcherState) return { ...summary, watcherFallbackUsed: false };
   let used = false;
@@ -353,9 +408,8 @@ export async function fetchWalletPortfolio(explicitAddress = null, maxFeeFlop = 
   });
   const localAddr = readLocalWalletAddress();
   const watcherState = localAddr && localAddr === address ? readLocalWatcherSnapshot(address) : null;
-  const summary = applyWatcherWalletFallback(rawSummary, watcherState);
-
   const savedClaim = loadSavedClaimState(address);
+  const summary = mergeSavedClaimIntoSummary(applyWatcherWalletFallback(rawSummary, watcherState), savedClaim);
   const gasGuarded = Boolean(feeInfo?.ok && feeInfo.estimatedGasFlop > maxFeeFlop);
 
   return {

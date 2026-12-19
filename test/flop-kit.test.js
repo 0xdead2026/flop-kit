@@ -15,6 +15,8 @@ import {
   extractMailboxRelayCandidates,
   isFaucetRateLimitErrorMessage,
   isTransientWsDisconnectError,
+  isZeroGasOfferMissError,
+  mergeDirectMinerCandidates,
   parseAccountVouchers,
   parseServerRetryUntilMs,
   pickAgentPrompt,
@@ -40,7 +42,7 @@ import {
   parseRetryAfterHeaderSeconds,
   validateClaimNonce,
 } from '../src/modules/claim.js';
-import { applyWatcherWalletFallback, createDashboardServer, summarizeAccountLedger } from '../src/modules/dashboard.js';
+import { applyWatcherWalletFallback, createDashboardServer, mergeSavedClaimIntoSummary, summarizeAccountLedger } from '../src/modules/dashboard.js';
 import {
   encodeBase58Btc,
   generateEncryptedDid,
@@ -598,6 +600,35 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(isTransientWsDisconnectError(new Error('API-WS: disconnected from wss://testnet.flop.network/: 1006:: Abnormal Closure')), true);
   assert.equal(isTransientWsDisconnectError(new Error('computeChannel.MinerCapacityFullyReserved')), false);
 
+  // Zero-gas pre-flight skip classifier only matches pre-submission offer misses, never post-submission chain errors
+  assert.equal(
+    isZeroGasOfferMissError(new Error('no live signed offer matches the miner, model, escrow and duration; verify the offer source or wait for fresh terms. No channel was submitted')),
+    true
+  );
+  assert.equal(
+    isZeroGasOfferMissError(new Error('FinalizedTransactionError: computeChannel.MinerCapacityFullyReserved')),
+    false
+  );
+
+  // Multi-candidate merger deduplicates by miner address, preserves priority order, and populates defaults
+  const mergedMiners = mergeDirectMinerCandidates(
+    [
+      [
+        { address: '5Miner32B1111111111111111111111111111111111111', endpoint: 'https://chat.flop.network/api/miner-session/5Miner32B1111111111111111111111111111111111111', model: 'qwen/qwen3-32b-fp8' },
+        { address: '5Miner14B1111111111111111111111111111111111111', endpoint: 'https://chat.flop.network/api/miner-session/5Miner14B1111111111111111111111111111111111111', model: 'qwen/qwen3-14b' },
+      ],
+      [
+        { address: '5Miner14B1111111111111111111111111111111111111', endpoint: 'https://chat.flop.network/api/miner-session/5Miner14B1111111111111111111111111111111111111', model: 'qwen/qwen3-14b' },
+        { address: '5MinerAlt1111111111111111111111111111111111111', endpoint: 'https://chat.flop.network/api/miner-session/5MinerAlt1111111111111111111111111111111111111' },
+      ],
+    ],
+    'qwen/qwen3-8b',
+    8
+  );
+  assert.equal(mergedMiners.length, 3);
+  assert.equal(mergedMiners[0].model, 'qwen/qwen3-32b-fp8');
+  assert.equal(mergedMiners[2].model, 'qwen/qwen3-8b');
+
   const parsedV = parseAccountVouchers({
     finalizedBlock: 553178,
     streams: [
@@ -1055,6 +1086,32 @@ test('Dashboard account ledger reconciles faucet batchAll claims, vouchers, gas 
   assert.equal(staleUpgrade.watcherFallbackUsed, true);
   assert.equal(staleUpgrade.agentVoucherFlop, 27.0318);
   assert.equal(staleUpgrade.finalizedVoucherBlock, 1602896);
+
+  // Local finalized claim receipt merges into stale cached Flopscan summary without duplicating existing hashes
+  const withNewClaim = mergeSavedClaimIntoSummary(
+    {
+      claimCount: 6,
+      totalClaimedFlop: 117,
+      claims: [{ hash: '0xclaimOld', flop: 36 }],
+      freeFlop: 2,
+      reservedFlop: 0,
+      agentVoucherFlop: 27.0563,
+      totalOutflowFlop: 115,
+      estimatedGasFeesFlop: 87.9437,
+    },
+    { status: 'finalized', txHash: '0xclaimNew40', amountFlop: 40, lastGrantAt: '2026-12-19T04:23:04Z' }
+  );
+  assert.equal(withNewClaim.claimCount, 7);
+  assert.equal(withNewClaim.totalClaimedFlop, 157);
+  assert.equal(withNewClaim.claims[0].hash, '0xclaimNew40');
+  assert.equal(withNewClaim.localClaimMerged, true);
+  const noDup = mergeSavedClaimIntoSummary(withNewClaim, {
+    status: 'finalized',
+    txHash: '0xclaimNew40',
+    amountFlop: 40,
+  });
+  assert.equal(noDup.claimCount, 7);
+  assert.equal(noDup.totalClaimedFlop, 157);
 });
 
 test('Weekly telemetry report generator computes gas percentiles, enforces privacy guard, and syncs pins safely', () => {
@@ -1255,7 +1312,7 @@ test('WebSocket reconnect retry shield recovers transparently from 1006 blips wi
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.20\.1/);
+  assert.match(ver, /flop-kit v1\.21\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
