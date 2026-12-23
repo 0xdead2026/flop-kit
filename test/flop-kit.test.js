@@ -9,6 +9,7 @@ import { NETWORKS, OFFICIAL_CLI } from '../src/constants.js';
 import { MESSAGES, t } from '../src/i18n.js';
 import { buildOfficialSessionCommand } from '../src/modules/agent.js';
 import {
+  buildSdkSessionHelperScript,
   computeSdkMaxFeeMultiplierRaw,
   effectiveSpendCapFlop,
   estimateModelParamScore,
@@ -628,6 +629,28 @@ test('Autopilot auto-spend gate and pinned-genesis enrollment challenge validato
   assert.equal(mergedMiners.length, 3);
   assert.equal(mergedMiners[0].model, 'qwen/qwen3-32b-fp8');
   assert.equal(mergedMiners[2].model, 'qwen/qwen3-8b');
+
+  // Mailbox relay fallback still extracts candidates via 0x modelHash even when gateway returns models=0
+  const hashOnlyCandidates = extractMailboxRelayCandidates(
+    {
+      data: [
+        { offer: { miner: '5HashFallbackMiner11111111111111111111111111', modelHash: '0x4f8fcb14', minEscrow: '3000000000000000000', maxDuration: '1200' }, onChainFacts: { active: true } },
+      ],
+    },
+    [],
+    { totalCount: 0, maxFlop: 6.5 }
+  );
+  assert.equal(hashOnlyCandidates.length, 1);
+  assert.equal(hashOnlyCandidates[0].model, '0x4f8fcb14');
+
+  // SDK child helper script MUST parse as valid top-level ESM under Node (prevents Illegal return statement regressions)
+  const tmpHelper = path.join(os.tmpdir(), `flop-kit-sdk-helper-${process.pid}.mjs`);
+  try {
+    fs.writeFileSync(tmpHelper, buildSdkSessionHelperScript(), 'utf8');
+    execFileSync(process.execPath, ['--check', tmpHelper], { encoding: 'utf8' });
+  } finally {
+    fs.rmSync(tmpHelper, { force: true });
+  }
 
   const parsedV = parseAccountVouchers({
     finalizedBlock: 553178,
@@ -1312,7 +1335,7 @@ test('WebSocket reconnect retry shield recovers transparently from 1006 blips wi
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.21\.0/);
+  assert.match(ver, /flop-kit v1\.21\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

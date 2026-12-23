@@ -905,7 +905,7 @@ export function extractMailboxRelayCandidates(json, gwModels = [], { totalCount 
     if (maxFlopPlanck !== null && minEscrowPlanck > maxFlopPlanck) continue;
     if (seen.has(address)) continue;
     const mHash = m?.modelHash ? String(m.modelHash).toLowerCase() : null;
-    const model = m?.model || item?.model || (mHash ? modelByHash.get(mHash) : null) || null;
+    const model = m?.model || item?.model || (mHash ? modelByHash.get(mHash) : null) || mHash || null;
     if (!model) continue;
     const rawDur = Number(m?.maxDuration);
     seen.set(address, {
@@ -1212,25 +1212,8 @@ async function startLoopbackSessionRelay(targetBaseUrl) {
   };
 }
 
-async function executeDirectSessionViaSdk({
-  nodeModulesDir,
-  keystorePath,
-  passwordEnvName,
-  candidates,
-  maxFlop,
-  prompt,
-  maxFeeFlop,
-  activeCliPackage,
-}) {
-  const maxFeeMultiplierRawStr = computeSdkMaxFeeMultiplierRaw(maxFeeFlop);
-  const maxFlopRawStr = (BigInt(Math.round(Number(maxFlop) * 1e6)) * 10n ** 12n).toString();
-  const sdkUrl = pathToFileURL(path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'index.js')).href;
-  const capPath = path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'compute-channel', 'capacity-reservation.js');
-  const capUrl = fs.existsSync(capPath) ? pathToFileURL(capPath).href : null;
-  const keyringUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'keyring', 'index.js')).href;
-  const cryptoUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'util-crypto', 'index.js')).href;
-
-  const helperScript = `
+export function buildSdkSessionHelperScript() {
+  return `
 import fs from 'node:fs';
 const cfg = JSON.parse(process.env.FLOP_SDK_SESSION_CFG);
 const pw = process.env[cfg.passwordEnvName] || '';
@@ -1302,6 +1285,7 @@ keepalive.unref?.();
 try {
   let reservedCount = 0;
   let noOfferCount = 0;
+  let settled = false;
   const skippedDetails = [];
   for (const cand of cfg.candidates) {
     // Zero-gas on-chain capacity pre-flight: mirrors pallet_compute_channel::reserve_capacity so we never burn 100x gas on D-0542
@@ -1346,7 +1330,8 @@ try {
         skipped_before_hit: skippedDetails.length,
       };
       process.stdout.write('__FLOP_SDK_SESSION__' + JSON.stringify(out) + '\\n');
-      return;
+      settled = true;
+      break;
     } catch (err) {
       if (isZeroGasSkip(err)) {
         noOfferCount += 1;
@@ -1356,18 +1341,41 @@ try {
       throw err;
     }
   }
-  process.stdout.write('__FLOP_SDK_SKIP__' + JSON.stringify({
-    skipped: true,
-    checked: cfg.candidates.length,
-    reserved_count: reservedCount,
-    no_offer_count: noOfferCount,
-    details: skippedDetails.slice(0, 6),
-  }) + '\\n');
+  if (!settled) {
+    process.stdout.write('__FLOP_SDK_SKIP__' + JSON.stringify({
+      skipped: true,
+      checked: cfg.candidates.length,
+      reserved_count: reservedCount,
+      no_offer_count: noOfferCount,
+      details: skippedDetails.slice(0, 6),
+    }) + '\\n');
+  }
 } finally {
   clearInterval(keepalive);
   await client.disconnect();
 }
 `;
+}
+
+async function executeDirectSessionViaSdk({
+  nodeModulesDir,
+  keystorePath,
+  passwordEnvName,
+  candidates,
+  maxFlop,
+  prompt,
+  maxFeeFlop,
+  activeCliPackage,
+}) {
+  const maxFeeMultiplierRawStr = computeSdkMaxFeeMultiplierRaw(maxFeeFlop);
+  const maxFlopRawStr = (BigInt(Math.round(Number(maxFlop) * 1e6)) * 10n ** 12n).toString();
+  const sdkUrl = pathToFileURL(path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'index.js')).href;
+  const capPath = path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'compute-channel', 'capacity-reservation.js');
+  const capUrl = fs.existsSync(capPath) ? pathToFileURL(capPath).href : null;
+  const keyringUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'keyring', 'index.js')).href;
+  const cryptoUrl = pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'util-crypto', 'index.js')).href;
+
+  const helperScript = buildSdkSessionHelperScript();
 
   const cfg = {
     sdkUrl,
