@@ -1,32 +1,39 @@
 /**
- * Zero-dependency Expired Compute Channel Escrow Scanner & Safe Auto-Refunder.
+ * Zero-dependency Expired Compute Channel Escrow Scanner & Safe Auto-Refunder (v2.0.0).
  *
- * Recovers Testnet $FLOP left in un-settled, expired `computeChannel` offers by calling
- * the official on-chain `computeChannel.timeout(channelId)` extrinsic directly against
- * `wss://testnet.flop.network` (verifying exact Testnet genesis hash, never contacting
- * any third-party site or wallet wrapper).
- *
- * Strictly profitable by default:
- *   - Skips any run while live `TransactionPayment.NextFeeMultiplier` puts timeout gas
- *     above `--max-fee-flop` (default `0.10` FLOP).
- *   - For each on-chain `Open` expired channel owned by the wallet, verifies exact
- *     `paymentInfo` partialFee and ONLY submits `timeout(id)` when
- *     `depositFlop - feeFlop >= minNetFlop` (default `0.01` FLOP) AND
- *     `depositFlop >= feeFlop * 1.25` (so dust channels like 0.01 FLOP at 0.014 FLOP gas
- *     are safely skipped instead of losing balance).
+ * Recovers Testnet $FLOP left in un-settled, expired `computeChannel` sessions by calling
+ * the official on-chain `computeChannel.timeout(channelId)` extrinsic with:
+ *   1. Deterministic `channelIdV1(genesis, agent, miner, nonce)` derivation from `tx.params`
+ *      for `openChannel`, `openChannelWithOffer`, `openChannelWithProfiledOffer`, and `forceOpen`
+ *      (resilient even when Flopscan omits decoded events on `/api/transactions/<hash>`).
+ *   2. Local crash-safe channel journal (`~/.flop-kit/claims/<addr>-channels.json`) merge so
+ *      opened channels are NEVER lost even during explorer outages.
+ *   3. Multi-RPC failover (`testnet.flop.network`, `publicnode`, `rubynodes`, all pinned to
+ *      exact Testnet genesis) + bounded optimal saturation tip (#4361) at >=20x/50x gas so
+ *      refund transactions enter blocks reliably without 120s mempool starvation.
+ *   4. Strict profitability & solvency guards: skips any channel where fee > maxFeeFlop,
+ *      net < minNetFlop, deposit < 1.25 * fee, or free balance < 1.15 * fee.
  *
  * Keeps `"dependencies": {}`: on-chain submission reuses the official `@polkadot/api`
- * already cached locally by `npx --package @flop-labs/cli@...`.
+ * and `@flop-labs/sdk` cached locally by `@flop-labs/cli`.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { c, drawBox, formatNum } from '../ansi.js';
 import { BRANDING } from '../branding.js';
 import { NETWORKS, OFFICIAL_LINKS } from '../constants.js';
 import { assertOfficialUrl, fetchFeeMultiplier } from '../rpc.js';
 import { getKeysDir } from './agent.js';
+import {
+  TESTNET_RPC_FAILOVER_URLS,
+  computeOptimalTipPlanck,
+  getChannelJournalPath,
+  loadChannelJournal,
+  upsertChannelJournalEntry,
+} from './multiturn.js';
 
 const CHANNEL_ID_RE = /^0x[0-9a-fA-F]{64}$/;
 const SS58_RE = /^[1-9A-HJ-NP-Za-km-z]{46,50}$/;
@@ -42,8 +49,54 @@ function parseBigIntSafe(val) {
 
 export function estimateTimeoutFeeFlop(multiplier = 1) {
   const m = Number.isFinite(Number(multiplier)) && Number(multiplier) > 0 ? Number(multiplier) : 1;
-  // Calibrated on FLOP Testnet runtime v1014049: ~0.0140 FLOP at 1.0x NextFeeMultiplier
+  // Calibrated on FLOP Testnet runtime v1014049/v1014058: ~0.0140 FLOP at 1.0x NextFeeMultiplier
   return Number((0.014 * m).toFixed(4));
+}
+
+/**
+ * Extracts `(miner, nonce)` tuple from a computeChannel open extrinsic's decoded params
+ * so we can compute deterministic `channelIdV1(genesis, agent, miner, nonce)` even when
+ * explorer `/api/transactions/<hash>` omits event logs.
+ */
+export function extractOpenSeedFromTxParams(method, params) {
+  const m = String(method || '');
+  const p = Array.isArray(params) ? params : [];
+  if (!p.length) return null;
+
+  // openChannelWithOffer / openChannelWithProfiledOffer: params[0] is SessionOffer { miner, nonce, ... }
+  if (m === 'openChannelWithOffer' || m === 'openChannelWithProfiledOffer') {
+    const offer = p[0];
+    if (offer && typeof offer === 'object') {
+      const miner = String(offer.miner || '').trim();
+      const rawNonce = String(offer.nonce ?? '').replace(/,/g, '').trim();
+      if (SS58_RE.test(miner) && /^\d+$/.test(rawNonce)) {
+        return { miner, nonce: rawNonce };
+      }
+    }
+    return null;
+  }
+
+  // bare openChannel(miner, modelHash, measuredRoot, decodePolicyHash, precision, enclaveKey, agentKey, sla, escrow, nonce, settlementClass)
+  if (m === 'openChannel') {
+    const miner = String(p[0] || '').trim();
+    const rawNonce = String(p[9] ?? '').replace(/,/g, '').trim();
+    if (SS58_RE.test(miner) && /^\d+$/.test(rawNonce)) {
+      return { miner, nonce: rawNonce };
+    }
+    return null;
+  }
+
+  // forceOpen(miner, modelHash, measuredRoot, decodePolicyHash, precision, agentKey, sla, escrow, nonce)
+  if (m === 'forceOpen') {
+    const miner = String(p[0] || '').trim();
+    const rawNonce = String(p[8] ?? '').replace(/,/g, '').trim();
+    if (SS58_RE.test(miner) && /^\d+$/.test(rawNonce)) {
+      return { miner, nonce: rawNonce };
+    }
+    return null;
+  }
+
+  return null;
 }
 
 export function extractUnclosedCandidateTxs(transactions = [], agentAddress = '') {
@@ -64,13 +117,15 @@ export function extractUnclosedCandidateTxs(transactions = [], agentAddress = ''
       if (CHANNEL_ID_RE.test(cid)) timedOutIds.add(cid);
     } else if (
       sec === 'computeChannel' &&
-      meth.startsWith('openChannel') &&
+      (meth.startsWith('openChannel') || meth === 'forceOpen') &&
       (!agentAddress || tx.sender === agentAddress)
     ) {
+      const seed = extractOpenSeedFromTxParams(meth, tx.params);
       openTxs.push({
         hash: String(tx.hash || ''),
         timestamp: tx.timestamp ?? null,
         method: meth,
+        ...(seed ? { miner: seed.miner, nonce: seed.nonce } : {}),
       });
     }
   }
@@ -234,12 +289,24 @@ export function findCachedPolkadotNodeModules() {
   return null;
 }
 
-async function discoverCandidateChannelIdsFromFlopscan(address, limit = 200) {
+async function discoverCandidateChannels(address, limit = 200) {
+  // Always merge local crash-safe channel journal first (never misses locally opened channels)
+  const journalEntries = loadChannelJournal(address);
+  const journalOpenIds = new Set();
+  for (const e of journalEntries) {
+    const cid = String(e?.channelId || '').toLowerCase();
+    const st = String(e?.state || '').toLowerCase();
+    if (CHANNEL_ID_RE.test(cid) && ['opening', 'open', 'orphaned'].includes(st)) {
+      journalOpenIds.add(cid);
+    }
+  }
+
   const listUrl = assertOfficialUrl(
     `https://testnet.flopscan.io/api/accounts/${encodeURIComponent(address)}/transactions?limit=${limit}`
   );
   let res = null;
   let lastStatus = 0;
+  let flopscanFailed = false;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       res = await fetch(listUrl, {
@@ -249,57 +316,51 @@ async function discoverCandidateChannelIdsFromFlopscan(address, limit = 200) {
       lastStatus = res.status;
       if (res.ok) break;
       if (![502, 503, 504, 429].includes(res.status) || attempt === 3) break;
-    } catch (err) {
-      if (attempt === 3) throw err;
+    } catch {
+      if (attempt === 3) flopscanFailed = true;
     }
-    await new Promise((r) => setTimeout(r, attempt * 4000));
+    await new Promise((r) => setTimeout(r, attempt * 3500));
   }
-  if (!res || !res.ok) {
+
+  if (flopscanFailed || !res || !res.ok) {
+    if (journalOpenIds.size > 0) {
+      return {
+        openCount: 0,
+        timedOutCount: 0,
+        voucherMints: null,
+        candidateIds: [...journalOpenIds],
+        candidateSeeds: [],
+        journalCount: journalOpenIds.size,
+        fastSkipped: false,
+        flopscanWarning: `HTTP ${lastStatus || 0}`,
+      };
+    }
     throw new Error(`Flopscan transactions query failed: HTTP ${lastStatus}`);
   }
+
   const txs = await res.json();
   const { openTxs, timedOutIds } = extractUnclosedCandidateTxs(txs, address);
 
-  // Also check finalized voucher mint count: if opens - timeouts <= voucherMints, nothing is unclosed!
-  let voucherMints = null;
-  try {
-    const vUrl = assertOfficialUrl(
-      `https://testnet.flopscan.io/api/accounts/${encodeURIComponent(address)}/vouchers?limit=5`
-    );
-    const vRes = await fetch(vUrl, {
-      headers: { 'User-Agent': `${BRANDING.toolName}/${BRANDING.version}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (vRes.ok) {
-      const vj = await vRes.json();
-      const agentStream = (vj?.streams || []).find(
-        (s) => String(s?.source || '').toLowerCase() === 'agent'
-      );
-      if (agentStream) voucherMints = Number(agentStream.mints || 0);
+  // Collect deterministic (miner, nonce) seeds from tx.params so channelIdV1 can be derived
+  // even when Flopscan omits txDetail.events!
+  const candidateSeeds = [];
+  const needDetailTxs = [];
+  for (const t of openTxs) {
+    if (t.miner && t.nonce) {
+      candidateSeeds.push({ miner: t.miner, nonce: t.nonce, method: t.method, hash: t.hash });
+    } else if (t.hash) {
+      needDetailTxs.push(t);
     }
-  } catch {
-    voucherMints = null;
   }
 
-  if (
-    openTxs.length < limit &&
-    voucherMints !== null &&
-    openTxs.length - timedOutIds.size <= voucherMints
-  ) {
-    return {
-      openCount: openTxs.length,
-      timedOutCount: timedOutIds.size,
-      voucherMints,
-      candidateIds: [],
-      fastSkipped: true,
-    };
-  }
+  const candidateIds = new Set(journalOpenIds);
+  for (const cid of timedOutIds) candidateIds.delete(cid);
 
-  const candidateIds = new Set();
+  // Only hit per-tx detail endpoint for open txs that lacked miner/nonce params
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const batchSize = 2;
-  for (let i = 0; i < openTxs.length; i += batchSize) {
-    const batch = openTxs.slice(i, i + batchSize);
+  for (let i = 0; i < needDetailTxs.length; i += batchSize) {
+    const batch = needDetailTxs.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (t) => {
         const dUrl = assertOfficialUrl(
@@ -330,34 +391,32 @@ async function discoverCandidateChannelIdsFromFlopscan(address, limit = 200) {
         }
       })
     );
-    if (i + batchSize < openTxs.length) await sleep(200);
+    if (i + batchSize < needDetailTxs.length) await sleep(200);
   }
 
   return {
     openCount: openTxs.length,
     timedOutCount: timedOutIds.size,
-    voucherMints,
+    journalCount: journalOpenIds.size,
     candidateIds: [...candidateIds],
+    candidateSeeds,
+    timedOutIds: [...timedOutIds],
     fastSkipped: false,
   };
 }
 
-function runPolkadotRefundWorker({
-  nodeModulesDir,
-  keystorePath,
-  passwordEnvName,
-  address,
-  channelIds,
-  execute,
-  maxFeeFlop,
-  minNetFlop,
-}) {
-  const helperScript = `
-const fs = require('fs');
-const { ApiPromise, WsProvider, Keyring } = require('@polkadot/api');
-const { cryptoWaitReady } = require('@polkadot/util-crypto');
-
+export function buildRefundWorkerScript() {
+  return `
+import fs from 'node:fs';
 const cfg = JSON.parse(process.env.FLOP_REFUND_CFG);
+
+const [{ ApiPromise, WsProvider, Keyring }, { u8aToHex }, { cryptoWaitReady, decodeAddress }, transcriptMod] = await Promise.all([
+  import(cfg.urls.polkadotApi),
+  import(cfg.urls.polkadotUtil),
+  import(cfg.urls.polkadotCrypto),
+  cfg.urls.transcript ? import(cfg.urls.transcript).catch(() => null) : Promise.resolve(null),
+]);
+
 const parseBig = (v) => {
   const s = String(v ?? '0').replace(/,/g, '').trim();
   if (/^0x[0-9a-fA-F]+$/.test(s)) return BigInt(s);
@@ -394,7 +453,7 @@ const isOpenStatus = (h, j) => {
   return false;
 };
 
-(async () => {
+async function main() {
   await cryptoWaitReady();
   let pair = null;
   if (cfg.execute) {
@@ -405,23 +464,44 @@ const isOpenStatus = (h, j) => {
     pair = kr.addFromJson(ks);
     pair.decodePkcs8(pw);
   }
-  const api = await ApiPromise.create({ provider: new WsProvider(cfg.rpcWs, 5000) });
+  const api = await ApiPromise.create({ provider: new WsProvider(cfg.rpcUrls, 3000, {}, 25000), noInitWarn: true });
   try {
     const genesis = api.genesisHash.toHex();
     if (genesis.toLowerCase() !== cfg.expectedGenesis.toLowerCase()) {
       throw new Error('Genesis mismatch: ' + genesis);
     }
+
+    const timedOutSet = new Set((cfg.timedOutIds || []).map((s) => String(s).toLowerCase()));
+    const allIdSet = new Set((cfg.channelIds || []).map((s) => String(s).toLowerCase()));
+    if (typeof transcriptMod?.channelIdV1 === 'function' && Array.isArray(cfg.candidateSeeds) && cfg.candidateSeeds.length) {
+      const genBytes = api.genesisHash.toU8a();
+      const agentBytes = decodeAddress(cfg.address);
+      for (const seed of cfg.candidateSeeds) {
+        try {
+          const cidBytes = transcriptMod.channelIdV1(genBytes, agentBytes, decodeAddress(seed.miner), BigInt(seed.nonce));
+          const cidHex = u8aToHex(cidBytes).toLowerCase();
+          if (!timedOutSet.has(cidHex)) allIdSet.add(cidHex);
+        } catch {
+          // ignore malformed seed
+        }
+      }
+    }
+    const allIds = [...allIdSet];
+
     const header = await api.rpc.chain.getHeader();
     const curBlock = header.number.toNumber();
     const beforeAcc = await api.query.system.account(cfg.address);
     const beforeFree = Number(beforeAcc.data.free.toBigInt()) / 1e18;
     let runningFree = beforeFree;
+    let nextNonce = beforeAcc.nonce.toNumber();
 
     const inspected = [];
     const refunded = [];
     const skipped = [];
+    const tip = BigInt(cfg.tipPlanck || '0');
+    const tipFlop = Number(tip) / 1e18;
 
-    for (const id of cfg.channelIds) {
+    for (const id of allIds) {
       const ch = await api.query.computeChannel.channels(id);
       if (ch.isNone) continue;
       const h = ch.toHuman();
@@ -433,9 +513,10 @@ const isOpenStatus = (h, j) => {
       const agent = h?.agent || j?.agent || null;
       const tx = api.tx.computeChannel.timeout(id);
       const info = await tx.paymentInfo(cfg.address);
-      const fee = Number(info.partialFee.toBigInt()) / 1e18;
+      const baseFee = Number(info.partialFee.toBigInt()) / 1e18;
+      const fee = Number((baseFee + tipFlop).toFixed(4));
       const net = Number((dep - fee).toFixed(4));
-      const item = { channelId: id, agent, depositFlop: dep, expiresAtBlock: exp, feeFlop: fee, netFlop: net };
+      const item = { channelId: id, agent, depositFlop: dep, expiresAtBlock: exp, feeFlop: fee, baseFeeFlop: baseFee, tipFlop, netFlop: net };
       inspected.push(item);
 
       if (agent && agent !== cfg.address) {
@@ -446,7 +527,7 @@ const isOpenStatus = (h, j) => {
         skipped.push({ ...item, reason: 'not_expired' });
         continue;
       }
-      if (fee > cfg.maxFeeFlop) {
+      if (baseFee > cfg.maxFeeFlop) {
         skipped.push({ ...item, reason: 'fee_above_cap' });
         continue;
       }
@@ -460,22 +541,37 @@ const isOpenStatus = (h, j) => {
       }
 
       if (cfg.execute && pair) {
+        // Explicit sequential on-chain nonce + tip: replaces any stale untipped tx stuck at current nonce!
+        const submitNonce = nextNonce;
         const res = await new Promise((resolve, reject) => {
-          tx.signAndSend(pair, ({ status, dispatchError, txHash }) => {
-            if (status.isInBlock) {
+          let done = false;
+          let unsub = null;
+          const finish = (err, val) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (typeof unsub === 'function') { try { unsub(); } catch {} }
+            err ? reject(err) : resolve(val);
+          };
+          const timer = setTimeout(() => finish(null, { ok: false, error: 'timeout_tx_wait_expired_90s' }), 90_000);
+          tx.signAndSend(pair, { nonce: submitNonce, tip }, ({ status, dispatchError, txHash }) => {
+            if (status.isInBlock || status.isFinalized) {
               if (dispatchError) {
                 const msg = dispatchError.isModule
                   ? JSON.stringify(api.registry.findMetaError(dispatchError.asModule))
                   : dispatchError.toString();
-                resolve({ ok: false, txHash: txHash.toHex(), error: msg });
+                finish(null, { ok: false, txHash: txHash.toHex(), error: msg });
               } else {
-                resolve({ ok: true, txHash: txHash.toHex(), blockHash: status.asInBlock.toHex() });
+                finish(null, { ok: true, txHash: txHash.toHex(), blockHash: (status.isInBlock ? status.asInBlock : status.asFinalized).toHex() });
               }
             }
-          }).catch(reject);
+          }).then((u) => { unsub = u; }).catch((e) => finish(null, { ok: false, error: String(e?.message || e) }));
         });
         refunded.push({ ...item, ...res });
-        if (res.ok) runningFree = Math.max(0, runningFree + dep - fee);
+        if (res.ok) {
+          runningFree = Math.max(0, runningFree + dep - fee);
+          nextNonce += 1;
+        }
       }
     }
 
@@ -483,6 +579,7 @@ const isOpenStatus = (h, j) => {
     const afterFree = Number(afterAcc.data.free.toBigInt()) / 1e18;
     process.stdout.write('__FLOP_REFUND_JSON__' + JSON.stringify({
       ok: true,
+      checkedCount: allIds.length,
       currentBlock: curBlock,
       beforeFreeFlop: Number(beforeFree.toFixed(4)),
       afterFreeFlop: Number(afterFree.toFixed(4)),
@@ -494,33 +591,69 @@ const isOpenStatus = (h, j) => {
   } finally {
     await api.disconnect();
   }
-})().catch((e) => {
+}
+
+main().catch((e) => {
   process.stderr.write(String(e?.message || e) + '\\n');
   process.exit(1);
 });
 `;
+}
+
+function runPolkadotRefundWorker({
+  nodeModulesDir,
+  keystorePath,
+  passwordEnvName,
+  address,
+  channelIds,
+  candidateSeeds = [],
+  timedOutIds = [],
+  execute,
+  maxFeeFlop,
+  minNetFlop,
+  tipPlanck = '0',
+}) {
+  const transcriptPath = path.join(
+    nodeModulesDir,
+    '@flop-labs',
+    'sdk',
+    'dist',
+    'compute-channel',
+    'transcript.js'
+  );
+  const urls = {
+    polkadotApi: pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'api', 'index.js')).href,
+    polkadotUtil: pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'util', 'index.js')).href,
+    polkadotCrypto: pathToFileURL(path.join(nodeModulesDir, '@polkadot', 'util-crypto', 'index.js')).href,
+    transcript: fs.existsSync(transcriptPath) ? pathToFileURL(transcriptPath).href : null,
+  };
+
+  const helperScript = buildRefundWorkerScript();
 
   const cfg = {
-    rpcWs: NETWORKS.testnet.rpcWs,
+    urls,
+    rpcUrls: TESTNET_RPC_FAILOVER_URLS,
     expectedGenesis: NETWORKS.testnet.expectedGenesis,
     keystorePath,
     passwordEnvName,
     address,
     channelIds,
+    candidateSeeds,
+    timedOutIds,
     execute: Boolean(execute),
     maxFeeFlop,
     minNetFlop,
+    tipPlanck,
   };
 
-  const out = execFileSync(process.execPath, ['-e', helperScript], {
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', helperScript], {
     env: {
       ...process.env,
-      NODE_PATH: nodeModulesDir,
       NODE_OPTIONS: '--max-old-space-size=384',
       FLOP_REFUND_CFG: JSON.stringify(cfg),
     },
     encoding: 'utf8',
-    timeout: 180000,
+    timeout: 240000,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
@@ -578,8 +711,10 @@ export async function runRefundModule(lang = 'en', options = {}) {
     return out;
   }
 
-  // 2) Resolve candidate channel IDs (either explicit --channel or Flopscan account history)
+  // 2) Resolve candidate channel IDs (explicit --channel OR local journal + Flopscan params/events)
   let candidateIds = [];
+  let candidateSeeds = [];
+  let timedOutIds = [];
   let scanMeta = null;
   if (options.channel) {
     candidateIds = String(options.channel)
@@ -590,9 +725,11 @@ export async function runRefundModule(lang = 'en', options = {}) {
       throw new Error('Invalid --channel ID (expected 0x + 64 hex chars)');
     }
   } else {
-    scanMeta = await discoverCandidateChannelIdsFromFlopscan(address);
+    scanMeta = await discoverCandidateChannels(address);
     candidateIds = scanMeta.candidateIds;
-    if (scanMeta.fastSkipped || candidateIds.length === 0) {
+    candidateSeeds = scanMeta.candidateSeeds || [];
+    timedOutIds = scanMeta.timedOutIds || [];
+    if (candidateIds.length === 0 && candidateSeeds.length === 0) {
       const out = {
         ok: true,
         skipped: true,
@@ -608,7 +745,7 @@ export async function runRefundModule(lang = 'en', options = {}) {
     }
   }
 
-  // 3) Query live chain state (and optionally submit profitable computeChannel.timeout calls)
+  // 3) Query live chain state (and optionally submit profitable computeChannel.timeout calls with tip)
   const nmDir = findCachedPolkadotNodeModules();
   if (!nmDir) {
     throw new Error(
@@ -616,16 +753,44 @@ export async function runRefundModule(lang = 'en', options = {}) {
     );
   }
 
+  const tipPlanck = computeOptimalTipPlanck(feeInfo.multiplier).toString();
   const workerRes = runPolkadotRefundWorker({
     nodeModulesDir: nmDir,
     keystorePath,
     passwordEnvName,
     address,
     channelIds: candidateIds,
+    candidateSeeds,
+    timedOutIds,
     execute,
     maxFeeFlop,
     minNetFlop,
+    tipPlanck,
   });
+
+  // Update local channel journal for refunded channels and mark any non-Open journal channels closed
+  try {
+    const openSet = new Set((workerRes.openChannels || []).map((o) => String(o.channelId || '').toLowerCase()));
+    for (const r of workerRes.refunded || []) {
+      if (r.ok && r.channelId) {
+        upsertChannelJournalEntry(address, {
+          channelId: r.channelId,
+          state: 'refunded',
+          refundTx: r.txHash || null,
+        });
+      }
+    }
+    if (fs.existsSync(getChannelJournalPath(address))) {
+      for (const entry of loadChannelJournal(address)) {
+        const cid = String(entry?.channelId || '').toLowerCase();
+        if (['opening', 'open', 'orphaned'].includes(String(entry?.state || '').toLowerCase()) && !openSet.has(cid)) {
+          upsertChannelJournalEntry(address, { channelId: cid, state: 'closed_verified' });
+        }
+      }
+    }
+  } catch {
+    // non-fatal
+  }
 
   const finalOut = {
     ...workerRes,
@@ -649,7 +814,7 @@ export async function runRefundModule(lang = 'en', options = {}) {
           `Address:       ${c.white(address)}`,
           `Mode:          ${execute ? c.brightGreen('EXECUTE (on-chain timeout)') : c.cyan('DRY-RUN (pass --execute to refund)')}`,
           `Block / Gas:   #${formatNum(workerRes.currentBlock)} · ${feeInfo.multiplier.toFixed(1)}x (est ${estTimeoutFee.toFixed(4)} FLOP · cap ${maxFeeFlop} FLOP)`,
-          `Open Channels: ${openCount}  |  Refunded: ${c.brightGreen(String(refOk))}  |  Skipped (dust/active): ${workerRes.skipped.length}`,
+          `Checked IDs:   ${workerRes.checkedCount ?? candidateIds.length}  |  Open: ${openCount}  |  Refunded: ${c.brightGreen(String(refOk))}  |  Skipped: ${workerRes.skipped.length}`,
           `Balance:       ${workerRes.beforeFreeFlop.toFixed(4)} -> ${c.brightCyan(workerRes.afterFreeFlop.toFixed(4))} FLOP (net ${workerRes.netGainFlop >= 0 ? '+' : ''}${workerRes.netGainFlop.toFixed(4)} FLOP)`,
         ],
         { borderColor: refOk > 0 ? c.green : c.cyan }

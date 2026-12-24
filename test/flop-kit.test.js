@@ -65,14 +65,30 @@ import {
 } from '../src/modules/technocore.js';
 import { formatObservationReceipt } from '../src/modules/validator.js';
 import {
+  buildRefundWorkerScript,
   estimateTimeoutFeeFlop,
   evaluateChannelRefund,
   extractChannelIdFromTxDetail,
+  extractOpenSeedFromTxParams,
   extractUnclosedCandidateTxs,
   isChannelStatusOpen,
   parseDepositFlopFromChannelJson,
   parseExpiresBlockFromChannelJson,
 } from '../src/modules/refund.js';
+import {
+  assertSafeHttpsEndpoint,
+  buildMultiTurnHelperScript,
+  buildMultiTurnMessages,
+  computeBareChannelPlan,
+  computeOptimalTipPlanck,
+  estimateGnPerToken,
+  generateAnalyticalTable,
+  isHighGnDenseModel,
+  resolveModelContextBudget,
+  resolveMultiTurnBatchPlan,
+  scoreFlopscanMinerRecord,
+  selectDiversifiedTopMiners,
+} from '../src/modules/multiturn.js';
 import {
   assertNoSensitiveData,
   computeGasStats,
@@ -1286,6 +1302,183 @@ test('Expired computeChannel refund evaluator strictly enforces expiry, gas cap,
     }).eligible,
     false
   );
+
+  // Expired openChannel & forceOpen params seed deterministic channelIdV1 recovery
+  const offerSeed = extractOpenSeedFromTxParams('openChannelWithProfiledOffer', [
+    { miner: addr, nonce: '1,517,764,396,063,267,105' },
+  ]);
+  assert.deepEqual(offerSeed, { miner: addr, nonce: '1517764396063267105' });
+  const bareParams = new Array(11).fill('0x00');
+  bareParams[0] = addr;
+  bareParams[9] = '424242';
+  assert.deepEqual(extractOpenSeedFromTxParams('openChannel', bareParams), { miner: addr, nonce: '424242' });
+
+  // Refund ESM worker script MUST parse cleanly under Node --check
+  const tmpRefWorker = path.join(os.tmpdir(), `flop-kit-refund-worker-${process.pid}.mjs`);
+  try {
+    fs.writeFileSync(tmpRefWorker, buildRefundWorkerScript(), 'utf8');
+    execFileSync(process.execPath, ['--check', tmpRefWorker], { encoding: 'utf8' });
+  } finally {
+    fs.rmSync(tmpRefWorker, { force: true });
+  }
+});
+
+test('v2.0.0 multi-turn engine enforces dense model filter, safe HTTPS, bare channel math, FLOPScan scoring, and valid ESM', () => {
+  // High-G_n dense filter accepts 14B/27B/32B dense and rejects <=8B and sparse MoE a3b models
+  assert.equal(isHighGnDenseModel('qwen/qwen3-14b'), true);
+  assert.equal(isHighGnDenseModel('qwen/qwen2.5-14b-instruct'), true);
+  assert.equal(isHighGnDenseModel('qwen/qwen3-32b-fp8'), true);
+  assert.equal(isHighGnDenseModel('qwen/qwen3.8-27b'), true);
+  assert.equal(isHighGnDenseModel('qwen/qwen4-35b-a3b-fp8'), false);
+  assert.equal(isHighGnDenseModel('qwen/qwen3-30b-a3b'), false);
+  assert.equal(isHighGnDenseModel('qwen/qwen3-8b'), false);
+  assert.equal(isHighGnDenseModel('qwen/qwen3-4b'), false);
+  assert.equal(estimateGnPerToken('qwen/qwen3-32b-fp8'), 66);
+  assert.equal(estimateGnPerToken('qwen/qwen3-14b'), 30);
+  assert.equal(estimateGnPerToken('qwen/qwen4-35b-a3b-fp8'), 7);
+
+  // Strict HTTPS miner endpoint validator rejects plain HTTP, credentials, and private/loopback IPs
+  assert.equal(assertSafeHttpsEndpoint('https://p2.babcoq-nodes.net/'), 'https://p2.babcoq-nodes.net');
+  assert.throws(() => assertSafeHttpsEndpoint('http://p2.babcoq-nodes.net'), /must use HTTPS/);
+  assert.throws(() => assertSafeHttpsEndpoint('https://127.0.0.1:8645'), /Private or loopback/);
+  assert.throws(() => assertSafeHttpsEndpoint('https://10.0.0.5/'), /Private or loopback/);
+  assert.throws(() => assertSafeHttpsEndpoint('https://192.168.1.10/'), /Private or loopback/);
+  assert.throws(() => assertSafeHttpsEndpoint('https://user:pass@p2.babcoq-nodes.net'), /credentials/);
+
+  // Optimal #4361 tip stays 0 below 20x, bounded <= 0.14 FLOP at 100x
+  assert.equal(computeOptimalTipPlanck(1), 0n);
+  assert.equal(computeOptimalTipPlanck(19), 0n);
+  assert.equal(computeOptimalTipPlanck(30), 40_000_000_000_000_000n);
+  assert.equal(computeOptimalTipPlanck(100), 90_000_000_000_000_000n);
+
+  // Exact on-chain bare openChannel math (tariff=41335978835, babcoq rate=14509, cap=203129, escrow=1.50 FLOP)
+  const plan = computeBareChannelPlan({
+    capRate: 14509n,
+    capGflops: 203129n,
+    escrowFlop: 1.5,
+    minerMinEscrowFlop: 1.25,
+    unconsentedTariff: 41335978835n,
+  });
+  assert.equal(plan.fits, true);
+  assert.ok(plan.maxDuration >= 2400n && plan.maxDuration <= 2800n);
+  assert.ok(plan.maxSettleableGn > 400_000_000n);
+
+  // Rejects miners whose rate cannot sustain >=900 blocks at 1.50 FLOP (zero gas lost!)
+  const tooFastRate = computeBareChannelPlan({
+    capRate: 150000n,
+    capGflops: 150000n,
+    escrowFlop: 1.5,
+    unconsentedTariff: 41335978835n,
+  });
+  assert.equal(tooFastRate.fits, false);
+  assert.match(tooFastRate.reason, /window_too_short/);
+
+  // Multi-turn parallel batch planner protects 1.50 FLOP reserve and scales 1 -> 2 slots cleanly
+  const oneSlot = resolveMultiTurnBatchPlan({
+    targetPerSessionFlop: 1.5,
+    requestedParallel: 2,
+    freeFlop: 7.14,
+    minBalanceFlop: 1.5,
+    feeMultiplier: 100,
+    maxFeeFlop: 1.35,
+  });
+  assert.equal(oneSlot.allow, true);
+  assert.equal(oneSlot.effectiveParallel, 1);
+  assert.equal(oneSlot.escrowPerSessionFlop, 1.5);
+
+  const twoSlots = resolveMultiTurnBatchPlan({
+    targetPerSessionFlop: 1.5,
+    requestedParallel: 2,
+    freeFlop: 16.2,
+    minBalanceFlop: 1.5,
+    feeMultiplier: 100,
+    maxFeeFlop: 1.35,
+  });
+  assert.equal(twoSlots.allow, true);
+  assert.equal(twoSlots.effectiveParallel, 2);
+  assert.equal(twoSlots.escrowPerSessionFlop, 1.5);
+
+  const lowBal = resolveMultiTurnBatchPlan({
+    targetPerSessionFlop: 1.5,
+    requestedParallel: 2,
+    freeFlop: 2.0,
+    minBalanceFlop: 1.5,
+    feeMultiplier: 100,
+    maxFeeFlop: 1.35,
+  });
+  assert.equal(lowBal.allow, false);
+  assert.match(lowBal.reason, /low_balance_reserve/);
+
+  // Independent FLOPScan miner audit rejects bad/small-channel-refusing miners & scores healthy ones
+  assert.equal(scoreFlopscanMinerRecord({ blacklisted: true }).eligible, false);
+  assert.equal(
+    scoreFlopscanMinerRecord({
+      isActive: true,
+      blacklisted: false,
+      calibration: { phase: 'Active', capGflopsPerSec: 180000 },
+      work: {
+        inFlight: 1,
+        recentSessions: [
+          { escrow: '1500000000000000000', status: 'TimedOut' },
+          { escrow: '1200000000000000000', status: 'TimedOut' },
+          { escrow: '9900000000000000000', status: 'Settled', aggregateGn: '15000000', cooperative: true },
+        ],
+      },
+    }).eligible,
+    false
+  );
+  const healthyAudit = scoreFlopscanMinerRecord({
+    isActive: true,
+    blacklisted: false,
+    calibration: { phase: 'Active', capGflopsPerSec: 203129 },
+    work: {
+      inFlight: 2,
+      recentSessions: [
+        { escrow: '1500000000000000000', status: 'Settled', aggregateGn: '12000000', cooperative: true },
+        { escrow: '1500000000000000000', status: 'Settled', aggregateGn: '14000000', cooperative: true },
+      ],
+    },
+  });
+  assert.equal(healthyAudit.eligible, true);
+  assert.ok(healthyAudit.score > 70);
+
+  // Diversified selection enforces unique miner addresses AND unique hostnames
+  const diversified = selectDiversifiedTopMiners(
+    [
+      { address: '5MinerA', endpoint: 'https://host1.example.net', totalScore: 95 },
+      { address: '5MinerB', endpoint: 'https://host1.example.net', totalScore: 94 },
+      { address: '5MinerC', endpoint: 'https://host2.example.net', totalScore: 90 },
+    ],
+    5,
+    { rng: () => 0.5 }
+  );
+  assert.equal(diversified.length, 2);
+  assert.notEqual(diversified[0].hostname, diversified[1].hostname);
+
+  // Analytical table generator & sliding multi-turn messages respect context budgets
+  const budget32b = resolveModelContextBudget('qwen/qwen3-32b-fp8', 16384);
+  const table = generateAnalyticalTable({ seed: 42, targetTokens: budget32b.tableTargetTokens });
+  assert.ok(table.estTokens >= 9000 && table.estTokens <= 11000);
+  const msgs = buildMultiTurnMessages({
+    tableText: table.text,
+    turnIndex: 5,
+    historyPairs: [
+      { q: 'Q1', a: 'A1 summary' },
+      { q: 'Q2', a: 'A2 summary' },
+    ],
+    maxPromptTokens: budget32b.maxPromptTokens,
+  });
+  assert.equal(msgs[0].role, 'system');
+  assert.equal(msgs[msgs.length - 1].role, 'user');
+
+  // Multi-turn child ESM worker script MUST parse cleanly under Node --check (zero Illegal return regressions!)
+  const tmpMtWorker = path.join(os.tmpdir(), `flop-kit-mt-worker-${process.pid}.mjs`);
+  try {
+    fs.writeFileSync(tmpMtWorker, buildMultiTurnHelperScript(), 'utf8');
+    execFileSync(process.execPath, ['--check', tmpMtWorker], { encoding: 'utf8' });
+  } finally {
+    fs.rmSync(tmpMtWorker, { force: true });
+  }
 });
 
 test('WebSocket reconnect retry shield recovers transparently from 1006 blips without retrying chain errors', async () => {
@@ -1335,7 +1528,7 @@ test('WebSocket reconnect retry shield recovers transparently from 1006 blips wi
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v1\.21\.1/);
+  assert.match(ver, /flop-kit v2\.0\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

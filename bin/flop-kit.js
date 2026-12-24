@@ -62,6 +62,8 @@ export function parseArgs(argv) {
     spendIntervalHours: 6,
     minBalanceFlop: 0.25,
     maxFeeFlop: 0.25,
+    turns: 1,
+    parallel: 1,
     room: null,
     name: null,
     mailbox: null,
@@ -117,6 +119,12 @@ export function parseArgs(argv) {
     } else if (a === '--max-fee-flop') {
       const v = Number(args[++i]);
       if (Number.isFinite(v) && v >= 0) flags.maxFeeFlop = v;
+    } else if (a === '--turns') {
+      const v = Math.floor(Number(args[++i]));
+      if (Number.isFinite(v) && v >= 1) flags.turns = Math.min(32, v);
+    } else if (a === '--parallel') {
+      const v = Math.floor(Number(args[++i]));
+      if (Number.isFinite(v) && v >= 1) flags.parallel = Math.min(3, v);
     } else if (a === '--room') flags.room = args[++i];
     else if (a === '--name') flags.name = args[++i];
     else if (a === '--mailbox') flags.mailbox = args[++i];
@@ -171,6 +179,8 @@ function printHelp(lang) {
     '  --spend-interval-hours <N> Min hours between autopilot spend txs (default: 6)',
     '  --min-balance-flop <N>    Minimum free $FLOP gas reserve kept by autopilot (default: 0.25)',
     '  --max-fee-flop <N>        Skip spend if live Testnet gas fee exceeds N $FLOP (default: 0.25)',
+    '  --turns <N>               Turns per bare channel (default: 1; use 12+ for v2 high-G_n multi-turn)',
+    '  --parallel <N>            Concurrent multi-turn sessions in one shared process (1..3, default: 1)',
     '  --auto-upgrade-cli        Allow watcher to smoke-test and upgrade @flop-labs/cli pin',
     '  --auto-pull-repo          Allow watcher to fast-forward clean git main and verify tests',
     '  --env-file <path>         EnvironmentFile written by watcher for FLOP_CLI_PACKAGE',
@@ -269,6 +279,8 @@ async function main() {
       spendIntervalHours: flags.spendIntervalHours,
       minBalanceFlop: flags.minBalanceFlop,
       maxFeeFlop: flags.maxFeeFlop,
+      turns: flags.turns,
+      parallel: flags.parallel,
     });
   } else if (command === 'watcher') {
     await runWatcher(lang, {

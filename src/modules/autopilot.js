@@ -37,6 +37,11 @@ import {
   signWithKeystore,
   submitSignedTestnetClaim,
 } from './claim.js';
+import {
+  discoverAndScoreFastMiners,
+  executeMultiTurnSessions,
+  resolveMultiTurnBatchPlan,
+} from './multiturn.js';
 
 const COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
@@ -1658,6 +1663,8 @@ export async function runAutopilot(lang = 'en', options = {}) {
     Number(options.maxFeeFlop) >= 0
       ? Number(options.maxFeeFlop)
       : 0.25;
+  const turns = Math.max(1, Math.min(32, Math.floor(Number(options.turns) || 1)));
+  const parallel = Math.max(1, Math.min(3, Math.floor(Number(options.parallel) || 1)));
   const activeCliPackage = resolveActiveCliPackage();
 
   const hasKeystore = fs.existsSync(keystorePath);
@@ -1680,7 +1687,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         `Address:          ${keystoreAddress ? c.white(keystoreAddress) : c.gray('monitor-only (no keystore)')}`,
         `Official CLI:     ${c.cyan(activeCliPackage)}`,
         `Daily Auto-Claim: ${walletReady ? c.brightGreen('ENABLED (10 $FLOP / 24h when ready)') : c.yellow(`MONITOR-ONLY (set ${passwordEnvName} + keystore)`)}`,
-        `Auto-Spend:       ${autoSpend && walletReady ? c.brightCyan(`ARMED (max ${spendMaxFlop} FLOP · 1 tx / ${spendIntervalHours}h · reserve ${minBalanceFlop} FLOP · maxFee ${maxFeeFlop} FLOP)`) : c.gray('disabled (pass --auto-spend to arm)')}`,
+        `Auto-Spend:       ${autoSpend && walletReady ? c.brightCyan(`ARMED (max ${spendMaxFlop} FLOP · ${turns > 1 ? `multi-turn ${turns}t x${parallel} parallel` : '1t'} · 1 run / ${spendIntervalHours}h · reserve ${minBalanceFlop} FLOP · maxFee ${maxFeeFlop} FLOP)`) : c.gray('disabled (pass --auto-spend to arm)')}`,
       ],
       { borderColor: c.cyan }
     )
@@ -1826,21 +1833,135 @@ export async function runAutopilot(lang = 'en', options = {}) {
           spendIntervalHours,
         });
         const rawCapFlop = effectiveSpendCapFlop(spendMaxFlop, spendState);
-        const capCheck = resolveBalanceAdjustedSpendCap({
-          targetCapFlop: rawCapFlop,
-          freeFlop: balance?.ok ? balance.freeFlop : null,
-          minBalanceFlop,
-          feeMultiplier: feeInfo?.ok ? feeInfo.multiplier : null,
-          maxFeeFlop,
-          cachedFreeFlop: spendState?.lastKnownFreeFlop ?? null,
-          cachedBalanceAt: spendState?.lastKnownBalanceAt ?? null,
-        });
+        const multiTurnMode = turns > 1;
+        const sdkNmForMt = multiTurnMode ? findCachedFlopSdkNodeModules(activeCliPackage) : null;
 
         if (!spendGate.attempt) {
           console.log(`[${ts()}] [SPEND-SKIP] ${spendGate.reason}`);
-        } else if (!capCheck.allow) {
-          console.log(`[${ts()}] [SPEND-SKIP] ${capCheck.reason}`);
+        } else if (multiTurnMode && sdkNmForMt) {
+          const mtPlan = resolveMultiTurnBatchPlan({
+            targetPerSessionFlop: rawCapFlop,
+            requestedParallel: parallel,
+            freeFlop: balance?.ok ? balance.freeFlop : null,
+            minBalanceFlop,
+            feeMultiplier: feeInfo?.ok ? feeInfo.multiplier : null,
+            maxFeeFlop,
+            cachedFreeFlop: spendState?.lastKnownFreeFlop ?? null,
+            cachedBalanceAt: spendState?.lastKnownBalanceAt ?? null,
+          });
+          if (!mtPlan.allow) {
+            console.log(`[${ts()}] [SPEND-SKIP] ${mtPlan.reason}`);
+          } else {
+            console.log(
+              `[${ts()}] [MT-PLAN] mode=bare_multiturn turns=${turns} parallel=${mtPlan.effectiveParallel}/${parallel} escrowPerSession=${mtPlan.escrowPerSessionFlop} FLOP estGas=${mtPlan.estimatedGasPerSessionFlop ?? '?'} FLOP (${mtPlan.reason})`
+            );
+            try {
+              const disc = await discoverAndScoreFastMiners({
+                maxFlop: mtPlan.escrowPerSessionFlop,
+                parallelCount: mtPlan.effectiveParallel,
+              });
+              console.log(
+                `[${ts()}] [MT-DISCOVER] dir=${disc.directoryScanned} dense=${disc.denseEligible} proofLive=${disc.proofLiveCount} flopscanOk=${disc.flopscanPassedCount} selected=${disc.miners.length}${disc.miners[0] ? ` lead=${disc.miners[0].address} (${disc.miners[0].model})` : ''}`
+              );
+              if (!disc.ok || !disc.miners.length) {
+                console.log(`[${ts()}] [SPEND-WAIT] mt_no_dense_miners_available`);
+              } else {
+                const mtRes = await executeMultiTurnSessions({
+                  nodeModulesDir: sdkNmForMt,
+                  keystorePath,
+                  passwordEnvName,
+                  address: keystoreAddress,
+                  candidates: disc.miners,
+                  maxFlopPerSession: mtPlan.escrowPerSessionFlop,
+                  turns,
+                  parallel: mtPlan.effectiveParallel,
+                  feeMultiplier: feeInfo?.ok ? feeInfo.multiplier : 1,
+                  activeCliPackage,
+                });
+                if (mtRes.settledSessions > 0) {
+                  const prevEst = balance?.ok ? balance.freeFlop : spendState?.lastKnownFreeFlop ?? null;
+                  const estTotalCost =
+                    mtRes.totalEscrowFlop + (mtPlan.estimatedGasPerSessionFlop || 0.1) * mtRes.settledSessions;
+                  const firstOk = mtRes.results.find((r) => r.ok) || {};
+                  const newTotalCount = (spendState?.totalCount || 0) + mtRes.settledSessions;
+                  saveSpendState(keystoreAddress, {
+                    lane: mtRes.lane,
+                    cliPackage: activeCliPackage,
+                    address: keystoreAddress,
+                    miner: firstOk.miner || null,
+                    endpoint: firstOk.endpoint || null,
+                    model: firstOk.model || null,
+                    channel: firstOk.channelId || null,
+                    settleTx: firstOk.settleTx || null,
+                    cooperative: Boolean(firstOk.cooperative),
+                    aggregateGn: mtRes.totalAggregateGn,
+                    verifiedTurns: mtRes.totalVerifiedTurns,
+                    estVoucherFlop: mtRes.totalEstVoucherFlop,
+                    maxFlop: mtPlan.escrowPerSessionFlop,
+                    lastSpendAt: new Date().toISOString(),
+                    totalCount: newTotalCount,
+                    consecutiveErrors: 0,
+                    lastError: null,
+                    ...(Number.isFinite(Number(prevEst))
+                      ? {
+                          lastKnownFreeFlop: Math.max(0, Number(prevEst) - estTotalCost),
+                          lastKnownBalanceAt: balance?.ok ? new Date().toISOString() : spendState?.lastKnownBalanceAt || new Date().toISOString(),
+                        }
+                      : {}),
+                  });
+                  const savedClaim = loadSavedClaimState(keystoreAddress);
+                  if (savedClaim && (savedClaim.status === 'agent_spend_missing' || savedClaim.status === 'rollover_spend_required')) {
+                    saveClaimState(keystoreAddress, { ...savedClaim, status: 'spend_completed' });
+                    console.log(`[${ts()}] [CLAIM-UNLOCK] Settled multi-turn session unlocked ${savedClaim.status}; faucet claim ready.`);
+                  }
+                  console.log(
+                    `[${ts()}] [SPEND-SUCCESS] lane=${mtRes.lane} sessions=${mtRes.settledSessions}/${mtPlan.effectiveParallel} turns=${mtRes.totalVerifiedTurns} gn=${mtRes.totalAggregateGn} estVoucher=${mtRes.totalEstVoucherFlop.toFixed(4)} escrow=${mtRes.totalEscrowFlop.toFixed(2)} txCount=${newTotalCount}`
+                  );
+                } else {
+                  const firstErr = mtRes.results?.find((r) => r.error)?.error || 'no_sessions_settled';
+                  if (/no_eligible_candidate_remaining/.test(firstErr)) {
+                    console.log(
+                      `[${ts()}] [SPEND-WAIT] mt_zero_gas_preflight_skip (skipped=${mtRes.skippedCandidates})`
+                    );
+                  } else {
+                    saveSpendState(keystoreAddress, {
+                      ...(spendState || {}),
+                      address: keystoreAddress,
+                      consecutiveErrors: (spendState?.consecutiveErrors || 0) + 1,
+                      lastError: String(firstErr).slice(0, 240),
+                      lastErrorAt: new Date().toISOString(),
+                      lastErrorCliPackage: activeCliPackage,
+                    });
+                    console.log(`[${ts()}] [SPEND-ERR] multiturn: ${firstErr}`);
+                  }
+                }
+              }
+            } catch (err) {
+              const msg = err?.message || String(err);
+              saveSpendState(keystoreAddress, {
+                ...(spendState || {}),
+                address: keystoreAddress,
+                consecutiveErrors: (spendState?.consecutiveErrors || 0) + 1,
+                lastError: msg.slice(0, 240),
+                lastErrorAt: new Date().toISOString(),
+                lastErrorCliPackage: activeCliPackage,
+              });
+              console.log(`[${ts()}] [SPEND-ERR] multiturn: ${msg}`);
+            }
+          }
         } else {
+          const capCheck = resolveBalanceAdjustedSpendCap({
+            targetCapFlop: rawCapFlop,
+            freeFlop: balance?.ok ? balance.freeFlop : null,
+            minBalanceFlop,
+            feeMultiplier: feeInfo?.ok ? feeInfo.multiplier : null,
+            maxFeeFlop,
+            cachedFreeFlop: spendState?.lastKnownFreeFlop ?? null,
+            cachedBalanceAt: spendState?.lastKnownBalanceAt ?? null,
+          });
+          if (!capCheck.allow) {
+            console.log(`[${ts()}] [SPEND-SKIP] ${capCheck.reason}`);
+          } else {
           if (capCheck.reason === 'cached_balance_cushion') {
             console.log(
               `[${ts()}] [SPEND-INFO] Using recent cached balance cushion (${Number(spendState?.lastKnownFreeFlop).toFixed(4)} FLOP) during transient HTTP RPC slowdown.`
@@ -2019,6 +2140,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
             console.log(
               `[${ts()}] [SPEND-WAIT] public_inference_not_open_yet (relay=${relayProbe.statusCode ? `HTTP_${relayProbe.statusCode}/routes=${relayProbe.routeCount}` : 'offline'}, mailbox=${mailboxProbe.statusCode ? `HTTP_${mailboxProbe.statusCode}/offers=${mailboxProbe.offerCount}/venues=0` : 'offline'}, broker=${brokerProbe.statusCode ? `HTTP_${brokerProbe.statusCode}` : 'offline'}, nextCap=${txCapFlop}_FLOP, targetCap=${spendMaxFlop}_FLOP)`
             );
+          }
           }
         }
       }
