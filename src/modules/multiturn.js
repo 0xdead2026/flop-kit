@@ -971,7 +971,7 @@ export async function discoverAndScoreFastMiners({
   ).filter(Boolean);
 
   // 4) Independent official FLOPScan audit on live-proven miners
-  const audited = await mapWithConcurrency(probed.slice(0, 20), 6, async (cand) => {
+  const audited = await mapWithConcurrency(probed.slice(0, 24), 6, async (cand) => {
     const rec = await fetchFlopscanMinerAudit(cand.address, 6500);
     if (!rec) {
       return {
@@ -1005,10 +1005,17 @@ export async function discoverAndScoreFastMiners({
   });
 
   const survivors = audited.filter(Boolean);
-  // Strongly prefer FLOPScan-verified miners whenever at least `parallelCount` passed
+  // Always rank FLOPScan-verified miners first, keeping live-proven fallback candidates behind them
   const verifiedOnly = survivors.filter((m) => m.flopscanVerified);
-  const rankedInput = verifiedOnly.length >= Math.max(2, parallelCount) ? verifiedOnly : survivors;
-  const selected = selectDiversifiedTopMiners(rankedInput, Math.max(maxPoolSize, parallelCount * 6));
+  const unverifiedBackup = survivors.filter((m) => !m.flopscanVerified);
+  const targetPool = Math.max(maxPoolSize, parallelCount * 6);
+  const topVerified = selectDiversifiedTopMiners(verifiedOnly, targetPool);
+  const usedHosts = new Set(topVerified.map((m) => m.hostname));
+  const usedAddrs = new Set(topVerified.map((m) => m.address));
+  const extraBackup = selectDiversifiedTopMiners(unverifiedBackup, targetPool).filter(
+    (m) => !usedAddrs.has(m.address) && !usedHosts.has(m.hostname)
+  );
+  const selected = [...topVerified, ...extraBackup].slice(0, targetPool);
 
   return {
     ok: selected.length > 0,
@@ -1307,8 +1314,27 @@ async function main() {
       return { section: event.section, method: event.method, data };
     });
 
-  const submitSignedTx = async (pallet, method, args, { tip = BigInt(cfg.tipPlanck || '0'), waitFinalized = true } = {}) =>
-    withSignLock(async () => {
+  const submitSignedTx = async (pallet, method, args, { tip = BigInt(cfg.tipPlanck || '0'), waitFinalized = true } = {}) => {
+    let settled = false;
+    let unsub = null;
+    let timer = null;
+    let resolveResult;
+    let rejectResult;
+    const resultPromise = new Promise((resolve, reject) => {
+      resolveResult = resolve;
+      rejectResult = reject;
+    });
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (typeof unsub === 'function') { try { unsub(); } catch {} }
+      err ? rejectResult(err) : resolveResult(val);
+    };
+
+    // Hold the signing mutex ONLY while reserving nonce + broadcasting to the node (~0.3s),
+    // so parallel slots await block inclusion & finality concurrently!
+    await withSignLock(async () => {
       const tx = api.tx[pallet][method](...args);
       const head = await api.rpc.chain.getFinalizedHead();
       const header = await api.rpc.chain.getHeader(head);
@@ -1316,19 +1342,9 @@ async function main() {
       const era = api.registry.createType('ExtrinsicEra', { current: eraBirth, period: 64 });
       const chainNext = BigInt((await api.rpc.system.accountNextIndex(pair.address)).toString());
       const useNonce = chainNext > lastUsedNonce ? chainNext : lastUsedNonce + 1n;
-
-      const res = await new Promise((resolve, reject) => {
-        let settled = false;
-        let unsub = null;
-        const finish = (err, val) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (typeof unsub === 'function') { try { unsub(); } catch {} }
-          err ? reject(err) : resolve(val);
-        };
-        const timer = setTimeout(() => finish(new Error(pallet + '.' + method + ' timed out waiting for block inclusion (95s)')), 95_000);
-        tx.signAndSend(pair, { nonce: useNonce.toString(), blockHash: head, era, tip }, (cb) => {
+      timer = setTimeout(() => finish(new Error(pallet + '.' + method + ' timed out waiting for block inclusion (110s)')), 110_000);
+      try {
+        unsub = await tx.signAndSend(pair, { nonce: useNonce.toString(), blockHash: head, era, tip }, (cb) => {
           if (cb.isError) {
             return finish(new Error(pallet + '.' + method + ' status error: ' + cb.status.type));
           }
@@ -1347,13 +1363,16 @@ async function main() {
               });
             }
           }
-        }).then((u) => {
-          unsub = u;
-          lastUsedNonce = useNonce;
-        }).catch((e) => finish(e));
-      });
-      return res;
+        });
+        lastUsedNonce = useNonce;
+      } catch (e) {
+        finish(e);
+        throw e;
+      }
     });
+
+    return resultPromise;
+  };
 
   // Read chain constants once
   const initView = await getFinalizedView();
@@ -1612,6 +1631,9 @@ async function main() {
         ? (opened.snapshotCap < opened.currentCap ? opened.snapshotCap : opened.currentCap)
         : (opened.snapshotCap ?? cap.cap);
       const maxSettleableGn = effectiveCap * opened.maxDuration;
+      // Reserve at least 360 blocks (~6 min) before expiry so waitForSettlement + cooperative DA close ALWAYS lands in time
+      const safeCapBlocks = opened.maxDuration > 450n ? opened.maxDuration - 360n : (opened.maxDuration * 75n) / 100n;
+      const safeMaxSettleableGn = effectiveCap * safeCapBlocks;
       upsertJournal({
         channelId: channelIdHex,
         state: 'open',
@@ -1702,8 +1724,8 @@ async function main() {
         // Check remaining escrow & calibrated Gn allowance before launching next turn
         const estNextGn = lastTurnGn > 0n ? lastTurnGn : 900_000n;
         const projGn = session.aggregateGn() + estNextGn;
-        if (maxSettleableGn > 0n && projGn > (maxSettleableGn * 95n) / 100n) {
-          turnStopReason = 'approaching_calibrated_cap';
+        if (safeMaxSettleableGn > 0n && projGn > safeMaxSettleableGn) {
+          turnStopReason = 'approaching_safe_calibrated_cap';
           break;
         }
         const projPayable = transcriptMod.forceSettlePayable(basePerTurn, session.turnsVerified() + 1, projGn, pricePerGn);
@@ -1713,12 +1735,12 @@ async function main() {
         }
 
         let messages = buildMessages(tableText, tIdx, historyPairs, ctxBudget.maxPromptTokens);
+        // Omit temperature/top_p so the channel's pinned on-chain decodePolicyHash governs sampling cleanly!
         let request = {
           version: protoMod.STRUCTURED_CHAT_TURN_VERSION,
           model: (provenInfo.modelIdentity || expectedIdentity).requestedSlug,
           messages,
           max_tokens: ctxBudget.maxOutputTokens || 256,
-          temperature: 0.2,
         };
         // Enforce #4334 2MB turn-body safety cap strictly before sending
         let encodedLen = protoMod.encodeChatTurnEnvelope(request).byteLength;
@@ -1753,12 +1775,13 @@ async function main() {
               request = { ...request, messages };
               continue;
             }
-            const isRetryable = retry === 0 && !/tariff exceeds|calibrated|receipt/i.test(errMsg);
+            const isRetryable = retry === 0 && !/tariff exceeds|calibrated|receipt|decode policy/i.test(errMsg);
             if (isRetryable) {
               logLine('MT-RETRY', 'slot=' + slotNum + ' turn=' + (tIdx + 1) + ' err=' + errMsg.slice(0, 120));
               await sleep(3000);
               continue;
             }
+            logLine('MT-TURN-ERR', 'slot=' + slotNum + ' cid=' + channelIdHex.slice(0, 12) + ' turn=' + (tIdx + 1) + ' err=' + errMsg.slice(0, 160));
             turnStopReason = 'turn_' + (tIdx + 1) + '_err: ' + errMsg.slice(0, 100);
             receipt = null;
             break;
@@ -2027,7 +2050,7 @@ export async function executeMultiTurnSessions({
     turns: clampedTurns,
     parallel: clampedParallel,
     minDurationBlocks: 900,
-    maxDurationBlocks: 2800,
+    maxDurationBlocks: 2400,
     questions: ANALYTICAL_TURN_QUESTIONS,
   };
 
@@ -2055,7 +2078,7 @@ export async function executeMultiTurnSessions({
       out += text;
       // Stream live [MT-*] progress lines directly to stdout/journalctl
       for (const line of text.split(/\r?\n/)) {
-        if (/\[MT-(?:OPEN|LIVE|TURN|RETRY|CLOSE-WARN|SETTLED|OPEN-ERR|CONN-ERR)\]/.test(line)) {
+        if (/\[MT-(?:OPEN|LIVE|TURN|TURN-ERR|RETRY|CLOSE-WARN|SETTLED|OPEN-ERR|CONN-ERR)\]/.test(line)) {
           process.stdout.write(line + '\n');
         }
       }

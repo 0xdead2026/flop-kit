@@ -1471,10 +1471,12 @@ test('v2.0.0 multi-turn engine enforces dense model filter, safe HTTPS, bare cha
   assert.equal(msgs[0].role, 'system');
   assert.equal(msgs[msgs.length - 1].role, 'user');
 
-  // Multi-turn child ESM worker script MUST parse cleanly under Node --check (zero Illegal return regressions!)
+  // Multi-turn child ESM worker script MUST parse cleanly under Node --check AND never hardcode conflicting temperature
+  const mtScript = buildMultiTurnHelperScript();
+  assert.doesNotMatch(mtScript, /temperature\s*:/, 'Must omit temperature so pinned decodePolicyHash governs sampling');
   const tmpMtWorker = path.join(os.tmpdir(), `flop-kit-mt-worker-${process.pid}.mjs`);
   try {
-    fs.writeFileSync(tmpMtWorker, buildMultiTurnHelperScript(), 'utf8');
+    fs.writeFileSync(tmpMtWorker, mtScript, 'utf8');
     execFileSync(process.execPath, ['--check', tmpMtWorker], { encoding: 'utf8' });
   } finally {
     fs.rmSync(tmpMtWorker, { force: true });
@@ -1528,7 +1530,7 @@ test('WebSocket reconnect retry shield recovers transparently from 1006 blips wi
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v2\.0\.0/);
+  assert.match(ver, /flop-kit v2\.0\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);
