@@ -891,15 +891,19 @@ export async function discoverAndScoreFastMiners({
         }
         const gnTok = estimateGnPerToken(model);
         const freeSlots = Number(m.free_slots ?? m.capacity_free_slots ?? 1);
+        const totalSlots = Number(m.total_slots ?? m.maxConcurrentSessions ?? 16);
+        // Prefer miners with fewer split slots (higher per-channel G_n/s rate -> faster settlement!)
+        const slotSpeedBonus = totalSlots > 0 && totalSlots <= 16 ? 8 : totalSlots <= 24 ? 4 : 0;
         const sr6 = Number(m.successRate6h ?? m.successRate24h ?? 80);
         const settled6 = Number(m.settled6h ?? m.settled24h ?? 0);
         const lat = Number(m.latencyMs ?? 500);
-        // Prefer high-reliability, high-free-slot, low-latency dense large models
+        // Prefer high-reliability, high-free-slot, faster-settling, low-latency dense large models
         const dirScore =
           Math.min(35, sr6 * 0.35) +
           Math.min(20, Math.log10(Math.max(1, settled6 + 1)) * 8) +
           Math.min(18, gnTok * 0.28) +
           Math.min(12, Math.max(0, freeSlots) * 1.2) +
+          slotSpeedBonus +
           Math.max(0, 10 - lat / 120);
 
         rawByMiner.set(m.miner, {
@@ -1631,8 +1635,10 @@ async function main() {
         ? (opened.snapshotCap < opened.currentCap ? opened.snapshotCap : opened.currentCap)
         : (opened.snapshotCap ?? cap.cap);
       const maxSettleableGn = effectiveCap * opened.maxDuration;
-      // Reserve at least 360 blocks (~6 min) before expiry so waitForSettlement + cooperative DA close ALWAYS lands in time
-      const safeCapBlocks = opened.maxDuration > 450n ? opened.maxDuration - 360n : (opened.maxDuration * 75n) / 100n;
+      // Reserve at least 360 blocks (~9 min at 1.6s/blk) before expiry AND cap wait horizon at 1,400 blocks (~36 min)
+      // so cooperative settlement + DA publication always finish well inside timeout budgets.
+      const expSafeBlocks = opened.maxDuration > 450n ? opened.maxDuration - 360n : (opened.maxDuration * 75n) / 100n;
+      const safeCapBlocks = expSafeBlocks < 1400n ? expSafeBlocks : 1400n;
       const safeMaxSettleableGn = effectiveCap * safeCapBlocks;
       upsertJournal({
         channelId: channelIdHex,
@@ -1825,6 +1831,7 @@ async function main() {
 
       // Wait for calibration burst-cap elapsed-block allowance before requesting settlement
       let scanStartBlock = opened.openedAt;
+      let lastWaitLogMs = 0;
       for (;;) {
         const st = await readChannelSnapshot(channelIdBytes);
         if (!st.channel || st.channel.state !== 'Open') break;
@@ -1838,7 +1845,13 @@ async function main() {
           scanStartBlock = st.block;
           break;
         }
-        await sleep(2000);
+        if (Date.now() - lastWaitLogMs >= 60_000 && liveCap > 0n) {
+          lastWaitLogMs = Date.now();
+          const needBlocks = (totalGn + liveCap - 1n) / liveCap;
+          const remBlocks = needBlocks > elapsed ? needBlocks - elapsed : 0n;
+          logLine('MT-WAIT', 'slot=' + slotNum + ' cid=' + channelIdHex.slice(0, 12) + ' gn=' + totalGn.toString() + ' cap=' + liveCap.toString() + ' remBlocks=' + remBlocks.toString());
+        }
+        await sleep(3000);
       }
 
       let settlement = null;
@@ -2007,7 +2020,7 @@ export async function executeMultiTurnSessions({
   parallel = 2,
   feeMultiplier = 1,
   activeCliPackage = '',
-  timeoutMs = 2_400_000,
+  timeoutMs = 5_400_000,
 }) {
   const sdkBase = path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'compute-channel');
   const urls = {
@@ -2078,7 +2091,7 @@ export async function executeMultiTurnSessions({
       out += text;
       // Stream live [MT-*] progress lines directly to stdout/journalctl
       for (const line of text.split(/\r?\n/)) {
-        if (/\[MT-(?:OPEN|LIVE|TURN|TURN-ERR|RETRY|CLOSE-WARN|SETTLED|OPEN-ERR|CONN-ERR)\]/.test(line)) {
+        if (/\[MT-(?:OPEN|LIVE|TURN|TURN-ERR|WAIT|RETRY|CLOSE-WARN|SETTLED|OPEN-ERR|CONN-ERR)\]/.test(line)) {
           process.stdout.write(line + '\n');
         }
       }
