@@ -803,7 +803,7 @@ async function fetchFlopscanMinerAudit(minerAddress, timeoutMs = 7000) {
   return null;
 }
 
-async function probeMinerInfoProof(candidate, expectedGenesisNo0x, timeoutMs = 5500) {
+async function probeMinerInfoProof(candidate, expectedGenesisNo0x, timeoutMs = 5500, { allowAnyModel = false } = {}) {
   const started = Date.now();
   try {
     const safeBase = assertSafeHttpsEndpoint(candidate.endpoint);
@@ -831,7 +831,7 @@ async function probeMinerInfoProof(candidate, expectedGenesisNo0x, timeoutMs = 5
     const modelId = proof.model_identity;
     if (!modelId || typeof modelId !== 'object' || !modelId.model_hash) return null;
     const slug = String(modelId.requested_slug || candidate.model || '');
-    if (!isHighGnDenseModel(slug)) return null;
+    if (!allowAnyModel && !isHighGnDenseModel(slug)) return null;
 
     return {
       ...candidate,
@@ -857,6 +857,7 @@ export async function discoverAndScoreFastMiners({
   parallelCount = 2,
   maxPoolSize = 18,
   timeoutMs = 12000,
+  allowAnyModel = false,
 } = {}) {
   const expectedGenesisNo0x = NETWORKS.testnet.expectedGenesis.replace(/^0x/i, '').toLowerCase();
   const rawByMiner = new Map();
@@ -880,9 +881,11 @@ export async function discoverAndScoreFastMiners({
         if (m.gasPaused || m.tempPaused || m.floatPaused || m.lowSettlePaused || m.feePaused || m.degraded) continue;
         if (m.offerOnly === true || m.solvencyOk === false || m.capacity_fits === false) continue;
         const model = String(m.model || '').trim();
-        if (!isHighGnDenseModel(model)) continue;
+        if (!allowAnyModel && !isHighGnDenseModel(model)) continue;
         const minEsc = Number(m.minEscrowFlop ?? m.min_escrow_flop ?? 0);
         if (Number.isFinite(minEsc) && minEsc > Number(maxFlop) + 0.01) continue;
+        const freeSlotsNum = Number(m.free_slots ?? m.capacity_free_slots ?? 0);
+        if (Number.isFinite(freeSlotsNum) && freeSlotsNum < 2) continue;
         let safeEp;
         try {
           safeEp = assertSafeHttpsEndpoint(m.endpoint);
@@ -970,7 +973,7 @@ export async function discoverAndScoreFastMiners({
   // 3) Parallel live cryptographic /session/info-proof verification
   const probed = (
     await mapWithConcurrency(shortlist, 8, (cand) =>
-      probeMinerInfoProof(cand, expectedGenesisNo0x, 5500)
+      probeMinerInfoProof(cand, expectedGenesisNo0x, 5500, { allowAnyModel })
     )
   ).filter(Boolean);
 
@@ -1481,10 +1484,15 @@ async function main() {
       const cand = claimNextCandidate();
       if (!cand) break;
 
-      // 1) Zero-gas on-chain capacity pre-flight
+      // 1) Zero-gas on-chain capacity pre-flight (require >= minFreeSlots to prevent D-0542 inclusion races!)
       const cap = await capMod.readMinerCapacity(api, cand.address).catch(() => null);
+      const minSlots = BigInt(cfg.minFreeSlots || 2);
       if (!cap || cap.fits !== true || cap.cap <= 0n || cap.rate <= 0n) {
         skippedCandidates.push({ slot: slotNum, miner: cand.address, reason: cap?.reason || 'capacity_unfit' });
+        continue;
+      }
+      if (cap.free < cap.rate * minSlots) {
+        skippedCandidates.push({ slot: slotNum, miner: cand.address, reason: 'low_free_slots_' + (cap.free / cap.rate).toString() });
         continue;
       }
 
@@ -2021,6 +2029,7 @@ export async function executeMultiTurnSessions({
   feeMultiplier = 1,
   activeCliPackage = '',
   timeoutMs = 5_400_000,
+  minFreeSlots = 2,
 }) {
   const sdkBase = path.join(nodeModulesDir, '@flop-labs', 'sdk', 'dist', 'compute-channel');
   const urls = {
@@ -2062,6 +2071,7 @@ export async function executeMultiTurnSessions({
     tipPlanck,
     turns: clampedTurns,
     parallel: clampedParallel,
+    minFreeSlots: Math.max(1, Math.floor(Number(minFreeSlots) || 2)),
     minDurationBlocks: 900,
     maxDurationBlocks: 2400,
     questions: ANALYTICAL_TURN_QUESTIONS,

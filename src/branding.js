@@ -4,7 +4,7 @@
  */
 export const BRANDING = Object.freeze({
   toolName: 'flop-kit',
-  version: '2.0.2',
+  version: '2.0.3',
   taglineEn: 'Zero-Dependency FLOP Network Testnet Cockpit & Mission Control',
   taglineTr: 'Bağımlılıksız FLOP Network Testnet Kokpiti & Kontrol Merkezi',
   authorDisplay: '0xdead',
