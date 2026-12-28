@@ -1871,13 +1871,13 @@ async function main() {
             cand.endpoint,
             claim,
             {},
-            AbortSignal.timeout(90_000),
+            AbortSignal.timeout(210_000),
             signedHeaders,
             fetchMiner
           );
           if (!settledWire) return null;
           // Confirm on-chain finality (channel transitions out of Open)
-          const waitUntil = Date.now() + 180_000;
+          const waitUntil = Date.now() + 240_000;
           let nextBlk = scanStartBlock;
           while (Date.now() < waitUntil) {
             const st = await readChannelSnapshot(channelIdBytes);
@@ -1892,7 +1892,7 @@ async function main() {
               };
             }
             if (st.block >= nextBlk) nextBlk = st.block + 1n;
-            await sleep(2000);
+            await sleep(2500);
           }
           // Even if finalized scan lagged slightly, check one last time
           const finalCheck = await readChannelSnapshot(channelIdBytes);
@@ -1906,19 +1906,25 @@ async function main() {
               txHash: settledWire.txHash || '',
             };
           }
-          throw new Error('cooperative settle not finalized within 180s');
+          throw new Error('cooperative settle not finalized within 240s');
         });
         cooperative = Boolean(settlement?.cooperative);
         settleTx = settlement?.txHash || null;
       } catch (closeErr) {
         const cMsg = String(closeErr?.message || closeErr);
         logLine('MT-CLOSE-WARN', 'slot=' + slotNum + ' cid=' + channelIdHex.slice(0, 14) + ' coop_err=' + cMsg.slice(0, 140));
-        // Check if channel actually settled on-chain despite HTTP timeout
-        const post = await readChannelSnapshot(channelIdBytes).catch(() => null);
-        if (post?.channel && post.channel.state !== 'Open') {
+        // Miners on congested 100x blocks often finish DA + TOPLOC + cooperative settle 60-180s after an HTTP timeout.
+        // Poll finalized chain state for up to 180s BEFORE ever spending gas on unilateral forceSettle!
+        let post = await readChannelSnapshot(channelIdBytes).catch(() => null);
+        const graceUntil = Date.now() + 180_000;
+        while (post?.channel && post.channel.state === 'Open' && Date.now() < graceUntil) {
+          await sleep(4000);
+          post = await readChannelSnapshot(channelIdBytes).catch(() => null);
+        }
+        if (!post?.channel || post.channel.state !== 'Open') {
           cooperative = true;
-        } else if (post?.channel && post.channel.state === 'Open') {
-          // Fall back to unilateral force_settle so verified work is still captured
+        } else {
+          // Fall back to unilateral force_settle only if still Open after full 180s grace
           try {
             const forced = await session.close();
             settleTx = forced?.txHash || null;
