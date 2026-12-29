@@ -229,6 +229,7 @@ export async function submitSignedTestnetClaim({
   forceNewNonce = false,
   verifiedFaucet = null,
   verifiedRpcGenesis = null,
+  maxBusyRetries = 1,
 } = {}) {
   const expectedGenesis = NETWORKS.testnet.expectedGenesis.toLowerCase();
 
@@ -285,20 +286,26 @@ export async function submitSignedTestnetClaim({
   const saved = loadSavedClaimState(address);
   let nonce;
   let reusedPendingNonce = false;
-  // Only reuse a saved nonce when the faucet actually queued/accepted it or timed out
-  // ambiguously (504 / 429). Never pin a nonce on unqueued errors like indexer_unavailable
-  // or origin 502 Bad Gateway (which can loop forever after a faucet server upgrade).
+  // Only reuse a saved nonce when the faucet actually queued/accepted it, timed out
+  // ambiguously (504 / 429), OR when the edge proxy rejected with `queue: "busy"` before
+  // forwarding (official llms.txt & cli@0.15.0 instruct repeating the exact same nonce!).
+  // Retain grant_pending / submitted_timeout nonces for 36h (#4585: 202->502 claims finalized up to 26.7h later).
   const reusableStatuses = new Set([
     'grant_pending',
     'included',
     'finalized',
     'submitted',
     'submitted_timeout',
+    'faucet_busy',
     'http_429',
     'http_504',
   ]);
   const savedAgeMs = saved?.updatedAt ? Date.now() - Date.parse(saved.updatedAt) : Infinity;
-  const maxReuseAgeMs = 4 * 60 * 60 * 1000; // 4 hours
+  const maxReuseAgeMs =
+    saved?.status === 'grant_pending' || saved?.status === 'submitted_timeout'
+      ? 36 * 60 * 60 * 1000
+      : 4 * 60 * 60 * 1000;
+  const canReuseBusyNonce = saved?.status !== 'faucet_busy' || saved?.queue === 'busy';
 
   if (explicitNonce) {
     nonce = String(explicitNonce).trim();
@@ -306,6 +313,7 @@ export async function submitSignedTestnetClaim({
     !forceNewNonce &&
     saved?.nonce &&
     reusableStatuses.has(saved?.status) &&
+    canReuseBusyNonce &&
     Number.isFinite(savedAgeMs) &&
     savedAgeMs < maxReuseAgeMs
   ) {
@@ -358,7 +366,7 @@ export async function submitSignedTestnetClaim({
       cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
-        'User-Agent': 'flop-kit/1.17.0',
+        Accept: 'application/json',
       },
       body: JSON.stringify(payload),
       signal: remainingSignal(),
@@ -420,7 +428,6 @@ export async function submitSignedTestnetClaim({
           cache: 'no-store',
           headers: {
             Authorization: `Bearer ${receipt}`,
-            'User-Agent': 'flop-kit/1.17.0',
             Accept: 'application/json',
           },
           signal: remainingSignal(),
@@ -493,18 +500,23 @@ export async function submitSignedTestnetClaim({
   };
 
   let attempt = await submitOnce();
-  // Match official @flop-labs/sdk retryBusy behavior: wait once on explicit edge queue saturation (`queue: "busy"`)
-  const busyDelaySec = Number(attempt.body?.retryAfterSeconds);
-  if (
-    !attempt.receiptSeen &&
-    attempt.httpStatus === 503 &&
-    attempt.body?.reason === 'faucet_busy' &&
-    attempt.body?.queue === 'busy' &&
-    Number.isFinite(busyDelaySec) &&
-    busyDelaySec >= 1 &&
-    busyDelaySec <= 36
-  ) {
-    await sleepMs(Math.ceil(busyDelaySec * 1000));
+  // Honor official Retry-After politely on explicit edge saturation (`queue: "busy"`),
+  // repeating the exact same signed request up to `maxBusyRetries` times (1..3) with +2s jitter.
+  const clampedBusyRetries = Math.max(0, Math.min(3, Math.floor(Number(maxBusyRetries) || 0)));
+  for (let busyTry = 0; busyTry < clampedBusyRetries; busyTry += 1) {
+    const busyDelaySec = Number(attempt.body?.retryAfterSeconds);
+    if (
+      attempt.receiptSeen ||
+      attempt.httpStatus !== 503 ||
+      attempt.body?.reason !== 'faucet_busy' ||
+      attempt.body?.queue !== 'busy' ||
+      !Number.isFinite(busyDelaySec) ||
+      busyDelaySec < 1 ||
+      busyDelaySec > 45
+    ) {
+      break;
+    }
+    await sleepMs(Math.ceil((busyDelaySec + 2) * 1000));
     attempt = await submitOnce();
   }
 
@@ -525,6 +537,7 @@ export async function submitSignedTestnetClaim({
     claimUrl,
     httpStatus: res.status,
     status: statusTag,
+    queue: body?.queue || null,
     txHash: body?.txHash || saved?.txHash || null,
     lastGrantAt: body?.success ? nowIso : saved?.lastGrantAt || null,
     amountFlop: body?.amount ?? faucetProbe.agentGrantFlop ?? 10,

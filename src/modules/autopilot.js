@@ -1753,7 +1753,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
         ? shouldProbeFaucet({
             savedState: refreshedClaimState,
             minIntervalMinutes: needsRefillUrgently ? 10 : 20,
-            busyIntervalMinutes: needsRefillUrgently ? 3 : 10,
+            busyIntervalMinutes: needsRefillUrgently ? 1 : 5,
           })
         : { probe: true, reason: 'monitor_mode' };
 
@@ -2165,6 +2165,7 @@ export async function runAutopilot(lang = 'en', options = {}) {
                 password,
                 verifiedFaucet: faucet,
                 verifiedRpcGenesis: tn?.ok && tn.genesisVerified ? tn.genesisHash : null,
+                maxBusyRetries: needsRefillUrgently ? 3 : 1,
               });
               const afterSaved = loadSavedClaimState(keystoreAddress);
               if (afterSaved) {
