@@ -1419,6 +1419,18 @@ test('v2.0.0 multi-turn engine enforces dense model filter, safe HTTPS, bare cha
   assert.equal(twoSlots.effectiveParallel, 2);
   assert.equal(twoSlots.escrowPerSessionFlop, 1.5);
 
+  const scaled25 = resolveMultiTurnBatchPlan({
+    targetPerSessionFlop: 5.5,
+    requestedParallel: 2,
+    freeFlop: 5.3743,
+    minBalanceFlop: 1.5,
+    feeMultiplier: 100,
+    maxFeeFlop: 1.35,
+  });
+  assert.equal(scaled25.allow, true);
+  assert.equal(scaled25.effectiveParallel, 1);
+  assert.ok(scaled25.escrowPerSessionFlop >= 2.5 && scaled25.escrowPerSessionFlop < 2.6);
+
   const lowBal = resolveMultiTurnBatchPlan({
     targetPerSessionFlop: 1.5,
     requestedParallel: 2,
@@ -1551,7 +1563,7 @@ test('WebSocket reconnect retry shield recovers transparently from 1006 blips wi
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v2\.1\.0/);
+  assert.match(ver, /flop-kit v2\.1\.1/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

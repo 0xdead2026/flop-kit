@@ -235,7 +235,9 @@ export function resolveMultiTurnBatchPlan({
     }
   }
 
-  const perSessionGasHeadroom = Number((estGas * 1.15 + tipFlop).toFixed(4));
+  // Bare openChannel weighs less than profiled-offer openChannel (which estGas is calibrated on),
+  // and `reserve` already sits behind every session; a tight 3% fee buffer avoids starving 2.5 FLOP tiers.
+  const perSessionGasHeadroom = Number((estGas * 1.03 + tipFlop).toFixed(4));
   const spendable = effectiveFree - reserve - (usedCache ? 0.5 : 0);
   const fullSlotCost = target + perSessionGasHeadroom;
 
