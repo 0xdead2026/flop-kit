@@ -906,7 +906,7 @@ export async function discoverAndScoreFastMiners({
       const list = Array.isArray(json?.miners) ? json.miners : Array.isArray(json?.data) ? json.data : [];
       dirCount = list.length;
       for (const m of list) {
-        if (!isDirectoryMinerEligible(m, { maxFlop, allowAnyModel, minFreeSlots: 2 })) continue;
+        if (!isDirectoryMinerEligible(m, { maxFlop, allowAnyModel, minFreeSlots: Number(maxFlop) <= 3.0 ? 1 : 2 })) continue;
         const model = String(m.model || '').trim();
         const minEsc = Number(m.minEscrowFlop ?? m.min_escrow_flop ?? 0);
         let safeEp;
@@ -1516,14 +1516,15 @@ async function main() {
       const cand = claimNextCandidate();
       if (!cand) break;
 
-      // 1) Zero-gas on-chain capacity pre-flight (require >= minFreeSlots to prevent D-0542 inclusion races!)
+      // 1) Zero-gas on-chain capacity pre-flight: require >=2 free slots when ample candidates exist,
+      // or >=1 full slot (cap.fits===true) on sparse low-escrow tiers backed by v1014062 #6378 priority tips!
       const cap = await capMod.readMinerCapacity(api, cand.address).catch(() => null);
-      const minSlots = BigInt(cfg.minFreeSlots || 2);
+      const effectiveMinSlots = cfg.candidates.length <= 3 ? 1n : BigInt(cfg.minFreeSlots || 2);
       if (!cap || cap.fits !== true || cap.cap <= 0n || cap.rate <= 0n) {
         skippedCandidates.push({ slot: slotNum, miner: cand.address, reason: cap?.reason || 'capacity_unfit' });
         continue;
       }
-      if (cap.free < cap.rate * minSlots) {
+      if (cap.free < cap.rate * effectiveMinSlots) {
         skippedCandidates.push({ slot: slotNum, miner: cand.address, reason: 'low_free_slots_' + (cap.free / cap.rate).toString() });
         continue;
       }
