@@ -164,15 +164,19 @@ export function resolveModelContextBudget(modelSlug = '', contextLength = null) 
 }
 
 /**
- * Bounded Substrate transaction tip aligned with #4361 priority saturation.
- * At >=50x congestion, a 0.09 FLOP tip saturates u64 priority cleanly without overspending,
- * preventing 120s mempool starvation timeouts. Strictly capped <= 0.14 FLOP.
+ * Bounded Substrate transaction tip aligned with runtime v1014062 (#6378 scaled tip priority).
+ * Under v1014062 full blocks rank calls cleanly by tip without early u64 saturation cliffs:
+ *   - Quiet chain (<15x): 0 FLOP
+ *   - Moderate congestion (15x..49x): 0.05 FLOP
+ *   - High congestion (>=50x): 0.11 FLOP for opens, 0.15 FLOP for profitable refunds
+ * Strictly capped <= 0.20 FLOP.
  */
-export function computeOptimalTipPlanck(feeMultiplier = 1) {
+export function computeOptimalTipPlanck(feeMultiplier = 1, { kind = 'open' } = {}) {
   const m = Number(feeMultiplier);
-  if (!Number.isFinite(m) || m < 20) return 0n;
-  if (m < 50) return 40_000_000_000_000_000n; // 0.04 FLOP
-  return 90_000_000_000_000_000n; // 0.09 FLOP (<= 0.14 FLOP cap)
+  if (!Number.isFinite(m) || m < 15) return 0n;
+  if (m < 50) return 50_000_000_000_000_000n; // 0.05 FLOP
+  if (kind === 'refund') return 150_000_000_000_000_000n; // 0.15 FLOP (<= 0.20 FLOP cap)
+  return 110_000_000_000_000_000n; // 0.11 FLOP (<= 0.20 FLOP cap)
 }
 
 /**
@@ -852,6 +856,30 @@ async function probeMinerInfoProof(candidate, expectedGenesisNo0x, timeoutMs = 5
   }
 }
 
+/**
+ * Pure directory entry eligibility filter for opted-in #2919 miners.
+ * Treats `free_slots: null` / `capacity_free_slots: null` as unknown (NOT 0!) so
+ * healthy `capacity_fits: true` miners proceed to authoritative zero-gas on-chain
+ * `readMinerCapacity(api, miner)` verification instead of being falsely discarded.
+ */
+export function isDirectoryMinerEligible(m, { maxFlop = 1.5, allowAnyModel = false, minFreeSlots = 2 } = {}) {
+  if (!m || typeof m !== 'object') return false;
+  if (!SS58_RE.test(String(m.miner || ''))) return false;
+  if (m.ready === false || m.workerReady === false) return false;
+  if (m.gasPaused || m.tempPaused || m.floatPaused || m.lowSettlePaused || m.feePaused || m.degraded) return false;
+  if (m.offerOnly === true || m.solvencyOk === false || m.capacity_fits === false) return false;
+  const model = String(m.model || '').trim();
+  if (!allowAnyModel && !isHighGnDenseModel(model)) return false;
+  const minEsc = Number(m.minEscrowFlop ?? m.min_escrow_flop ?? 0);
+  if (Number.isFinite(minEsc) && minEsc > Number(maxFlop) + 0.01) return false;
+  const rawFree = m.free_slots ?? m.capacity_free_slots;
+  if (rawFree !== null && rawFree !== undefined && rawFree !== '') {
+    const freeSlotsNum = Number(rawFree);
+    if (Number.isFinite(freeSlotsNum) && freeSlotsNum < minFreeSlots) return false;
+  }
+  return true;
+}
+
 export async function discoverAndScoreFastMiners({
   maxFlop = 1.5,
   parallelCount = 2,
@@ -876,16 +904,9 @@ export async function discoverAndScoreFastMiners({
       const list = Array.isArray(json?.miners) ? json.miners : Array.isArray(json?.data) ? json.data : [];
       dirCount = list.length;
       for (const m of list) {
-        if (!m || !SS58_RE.test(String(m.miner || ''))) continue;
-        if (m.ready === false || m.workerReady === false) continue;
-        if (m.gasPaused || m.tempPaused || m.floatPaused || m.lowSettlePaused || m.feePaused || m.degraded) continue;
-        if (m.offerOnly === true || m.solvencyOk === false || m.capacity_fits === false) continue;
+        if (!isDirectoryMinerEligible(m, { maxFlop, allowAnyModel, minFreeSlots: 2 })) continue;
         const model = String(m.model || '').trim();
-        if (!allowAnyModel && !isHighGnDenseModel(model)) continue;
         const minEsc = Number(m.minEscrowFlop ?? m.min_escrow_flop ?? 0);
-        if (Number.isFinite(minEsc) && minEsc > Number(maxFlop) + 0.01) continue;
-        const freeSlotsNum = Number(m.free_slots ?? m.capacity_free_slots ?? 0);
-        if (Number.isFinite(freeSlotsNum) && freeSlotsNum < 2) continue;
         let safeEp;
         try {
           safeEp = assertSafeHttpsEndpoint(m.endpoint);
@@ -893,7 +914,11 @@ export async function discoverAndScoreFastMiners({
           continue;
         }
         const gnTok = estimateGnPerToken(model);
-        const freeSlots = Number(m.free_slots ?? m.capacity_free_slots ?? 1);
+        const rawFree = m.free_slots ?? m.capacity_free_slots;
+        const freeSlots =
+          rawFree !== null && rawFree !== undefined && rawFree !== '' && Number.isFinite(Number(rawFree))
+            ? Number(rawFree)
+            : 4;
         const totalSlots = Number(m.total_slots ?? m.maxConcurrentSessions ?? 16);
         // Prefer miners with fewer split slots (higher per-channel G_n/s rate -> faster settlement!)
         const slotSpeedBonus = totalSlots > 0 && totalSlots <= 16 ? 8 : totalSlots <= 24 ? 4 : 0;
@@ -947,7 +972,7 @@ export async function discoverAndScoreFastMiners({
           minEscrowFlop: 0,
           poolId: 'chat-relay',
           gpu: '',
-          freeSlots: 1,
+          freeSlots: 4,
           dirScore: 35 + estimateGnPerToken(r.model) * 0.25,
           source: 'official_chat_relay',
         });
@@ -957,17 +982,22 @@ export async function discoverAndScoreFastMiners({
     // non-fatal
   }
 
-  // Pick a diverse shortlist across pools/hosts before auditing via FLOPScan
+  // Pick a diverse shortlist across pools/hosts before auditing via FLOPScan.
+  // Only apply per-pool throttling when >28 candidates exist so small low-escrow pools aren't thinned.
   const preSorted = [...rawByMiner.values()].sort((a, b) => b.dirScore - a.dirScore);
   const shortlist = [];
-  const poolCounts = new Map();
-  for (const item of preSorted) {
-    const pKey = item.poolId || item.address;
-    const c = poolCounts.get(pKey) || 0;
-    if (c >= 3 && shortlist.length < 28) continue;
-    poolCounts.set(pKey, c + 1);
-    shortlist.push(item);
-    if (shortlist.length >= 28) break;
+  if (preSorted.length <= 28) {
+    shortlist.push(...preSorted);
+  } else {
+    const poolCounts = new Map();
+    for (const item of preSorted) {
+      const pKey = item.poolId || item.address;
+      const c = poolCounts.get(pKey) || 0;
+      if (c >= 3 && shortlist.length < 28) continue;
+      poolCounts.set(pKey, c + 1);
+      shortlist.push(item);
+      if (shortlist.length >= 28) break;
+    }
   }
 
   // 3) Parallel live cryptographic /session/info-proof verification
@@ -1346,10 +1376,10 @@ async function main() {
       const head = await api.rpc.chain.getFinalizedHead();
       const header = await api.rpc.chain.getHeader(head);
       const eraBirth = Number(header.number.toString());
-      const era = api.registry.createType('ExtrinsicEra', { current: eraBirth, period: 64 });
+      const era = api.registry.createType('ExtrinsicEra', { current: eraBirth, period: 128 });
       const chainNext = BigInt((await api.rpc.system.accountNextIndex(pair.address)).toString());
       const useNonce = chainNext > lastUsedNonce ? chainNext : lastUsedNonce + 1n;
-      timer = setTimeout(() => finish(new Error(pallet + '.' + method + ' timed out waiting for block inclusion (110s)')), 110_000);
+      timer = setTimeout(() => finish(new Error(pallet + '.' + method + ' timed out waiting for block inclusion (180s)')), 180_000);
       try {
         unsub = await tx.signAndSend(pair, { nonce: useNonce.toString(), blockHash: head, era, tip }, (cb) => {
           if (cb.isError) {
@@ -1618,8 +1648,15 @@ async function main() {
           upsertJournal({ channelId: expectedCidHex, state: 'open_failed', error: lastErr.slice(0, 160) });
           continue;
         }
-        // Ambiguous timeout: leave as 'opening' in journal for refund.js to reconcile safely, and stop this slot
-        return { ok: false, slot: slotNum, miner: cand.address, channelId: expectedCidHex, error: lastErr };
+        // Slow-network inclusion recovery: check if expected channel actually landed Open on-chain!
+        const lateCheck = await readChannelSnapshot(expectedCidBytes).catch(() => null);
+        if (lateCheck?.channel && lateCheck.channel.state === 'Open') {
+          logLine('MT-OPEN-ADOPT', 'slot=' + slotNum + ' cid=' + expectedCidHex.slice(0, 14) + ' landed Open on-chain despite slow finality event; proceeding!');
+          openRes = { txHash: 'adopted_onchain', blockHash: '', events: [] };
+        } else {
+          // Ambiguous timeout: leave as 'opening' in journal for refund.js to reconcile safely, and stop this slot
+          return { ok: false, slot: slotNum, miner: cand.address, channelId: expectedCidHex, error: lastErr };
+        }
       }
 
       const openEv = openRes.events.find((e) => e.section === 'computeChannel' && e.method === 'ChannelOpened');
@@ -1767,7 +1804,7 @@ async function main() {
 
         let receipt = null;
         let turnElapsedSec = 0;
-        for (let retry = 0; retry < 2; retry += 1) {
+        for (let retry = 0; retry < 3; retry += 1) {
           const t0 = Date.now();
           try {
             receipt = await session.chatTurn(request, (r) => {
@@ -1787,6 +1824,13 @@ async function main() {
               tableText = buildDatasetTable(seedInt, currentTargetTokens);
               messages = buildMessages(tableText, tIdx, [], ctxBudget.maxPromptTokens);
               request = { ...request, messages };
+              continue;
+            }
+            const isGpuBusy = /429|gpu_busy|turn_queue_timeout|503|overloaded/i.test(errMsg);
+            if (isGpuBusy && retry < 2) {
+              const waitMs = 12_000 * (retry + 1);
+              logLine('MT-RETRY', 'slot=' + slotNum + ' turn=' + (tIdx + 1) + ' backoff=' + (waitMs / 1000) + 's err=' + errMsg.slice(0, 120));
+              await sleep(waitMs);
               continue;
             }
             const isRetryable = retry === 0 && !/tariff exceeds|calibrated|receipt|decode policy/i.test(errMsg);
@@ -2107,7 +2151,7 @@ export async function executeMultiTurnSessions({
       out += text;
       // Stream live [MT-*] progress lines directly to stdout/journalctl
       for (const line of text.split(/\r?\n/)) {
-        if (/\[MT-(?:OPEN|LIVE|TURN|TURN-ERR|WAIT|RETRY|CLOSE-WARN|SETTLED|OPEN-ERR|CONN-ERR)\]/.test(line)) {
+        if (/\[MT-(?:OPEN|OPEN-ADOPT|LIVE|TURN|TURN-ERR|WAIT|RETRY|CLOSE-WARN|SETTLED|OPEN-ERR|CONN-ERR)\]/.test(line)) {
           process.stdout.write(line + '\n');
         }
       }

@@ -83,6 +83,7 @@ import {
   computeOptimalTipPlanck,
   estimateGnPerToken,
   generateAnalyticalTable,
+  isDirectoryMinerEligible,
   isHighGnDenseModel,
   resolveModelContextBudget,
   resolveMultiTurnBatchPlan,
@@ -1345,11 +1346,31 @@ test('v2.0.0 multi-turn engine enforces dense model filter, safe HTTPS, bare cha
   assert.throws(() => assertSafeHttpsEndpoint('https://192.168.1.10/'), /Private or loopback/);
   assert.throws(() => assertSafeHttpsEndpoint('https://user:pass@p2.babcoq-nodes.net'), /credentials/);
 
-  // Optimal #4361 tip stays 0 below 20x, bounded <= 0.14 FLOP at 100x
+  // Runtime v1014062 (#6378 scaled tip priority): 0 below 15x, 0.05 at 15-49x, 0.11 open / 0.15 refund at >=50x (<= 0.20 FLOP cap)
   assert.equal(computeOptimalTipPlanck(1), 0n);
-  assert.equal(computeOptimalTipPlanck(19), 0n);
-  assert.equal(computeOptimalTipPlanck(30), 40_000_000_000_000_000n);
-  assert.equal(computeOptimalTipPlanck(100), 90_000_000_000_000_000n);
+  assert.equal(computeOptimalTipPlanck(14), 0n);
+  assert.equal(computeOptimalTipPlanck(30), 50_000_000_000_000_000n);
+  assert.equal(computeOptimalTipPlanck(100), 110_000_000_000_000_000n);
+  assert.equal(computeOptimalTipPlanck(100, { kind: 'refund' }), 150_000_000_000_000_000n);
+
+  // Directory eligibility preserves `free_slots: null` when `capacity_fits: true` (delegates to on-chain check)
+  // while still rejecting explicitly low numeric `free_slots < 2`, `capacity_fits: false`, or oversized minEscrowFlop
+  const sampleMinerBase = {
+    miner: '5FeCFHXj22vQYHVJDyaC6E2fmTL5oDgqGE9DuUgCihVavCwr',
+    model: 'qwen/qwen3-14b',
+    ready: true,
+    workerReady: true,
+    solvencyOk: true,
+    capacity_fits: true,
+    free_slots: null,
+    capacity_free_slots: null,
+    minEscrowFlop: 2.5,
+  };
+  assert.equal(isDirectoryMinerEligible(sampleMinerBase, { maxFlop: 2.6 }), true);
+  assert.equal(isDirectoryMinerEligible({ ...sampleMinerBase, free_slots: 1 }, { maxFlop: 2.6 }), false);
+  assert.equal(isDirectoryMinerEligible({ ...sampleMinerBase, free_slots: 3 }, { maxFlop: 2.6 }), true);
+  assert.equal(isDirectoryMinerEligible({ ...sampleMinerBase, capacity_fits: false }, { maxFlop: 2.6 }), false);
+  assert.equal(isDirectoryMinerEligible(sampleMinerBase, { maxFlop: 1.5 }), false);
 
   // Exact on-chain bare openChannel math (tariff=41335978835, babcoq rate=14509, cap=203129, escrow=1.50 FLOP)
   const plan = computeBareChannelPlan({
@@ -1530,7 +1551,7 @@ test('WebSocket reconnect retry shield recovers transparently from 1006 blips wi
 
 test('CLI binary runs --version, --help, doctor --json, calc --json, and verify --json cleanly', () => {
   const ver = execFileSync(process.execPath, [CLI_PATH, '--version'], { encoding: 'utf8' });
-  assert.match(ver, /flop-kit v2\.0\.5/);
+  assert.match(ver, /flop-kit v2\.1\.0/);
 
   const help = execFileSync(process.execPath, [CLI_PATH, '--help', '--lang', 'tr'], { encoding: 'utf8' });
   assert.match(help, /Kullanım:/);

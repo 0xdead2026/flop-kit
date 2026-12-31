@@ -753,7 +753,7 @@ export async function runRefundModule(lang = 'en', options = {}) {
     );
   }
 
-  const tipPlanck = computeOptimalTipPlanck(feeInfo.multiplier).toString();
+  const tipPlanck = computeOptimalTipPlanck(feeInfo.multiplier, { kind: 'refund' }).toString();
   const workerRes = runPolkadotRefundWorker({
     nodeModulesDir: nmDir,
     keystorePath,
